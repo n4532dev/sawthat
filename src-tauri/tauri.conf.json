@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "sawthat",
+  "identifier": "app.sawthat.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5188",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost data:; media-src 'self' asset: http://asset.localhost; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://asset.localhost",
+      "assetProtocol": { "enable": true, "scope": [] }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "resources": { "vendor/ffmpeg/bin/*": "./", "vendor/ffmpeg/LICENSE.txt": "ffmpeg-license.txt" },
+    "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "installer.nsh" } }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/n4532dev/sawthat/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY1OEZCOTA3OEUwREIyQzAKUldUQXNnMk9CN21QOWNqNGs5WmNlNC9uTGlDV0tPdWVNd01jcFMzV040NHFXZXo2YnY4aHczNnoK",
+      "requireSignedVersion": true
+    }
+  }
+}
