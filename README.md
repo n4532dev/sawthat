@@ -2,7 +2,7 @@
 
 free game recorder for windows. press a key and the last moments of your game are saved as a clip, or record whole sessions.
 
-![sawthat](showcase/sawthat-thumbnail.jpg)
+![sawthat](https://www.youtube.com/watch?v=_kbl-NrDq-g)
 
 ## what it does
 
