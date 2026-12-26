@@ -92,7 +92,6 @@ export interface Settings {
     capture: Capture
     audio: Audio
     toggleKey: string
-    startKey: string
     saveKey: string
   }
   games: Record<string, GameRule>

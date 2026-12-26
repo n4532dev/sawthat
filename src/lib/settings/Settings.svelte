@@ -27,6 +27,7 @@
   })
 
   const settings = $derived(app.settings!)
+  const clipStarts = starts.filter((s) => s.value !== 'off')
   const lengths = [10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 600, 900, 1200]
   const lengthIndex = $derived(lengths.findIndex((l) => l >= settings.clipping.length))
   const memory = $derived(Math.round((settings.clipping.capture.bitrate * (settings.clipping.length + 2)) / 8))
@@ -91,7 +92,7 @@
               <span class="mono">{clock(settings.clipping.length)}</span>
             </Row>
             <Row label="start on" hint={starts.find((s) => s.value === settings.clipping.autoStart)?.about}>
-              <Select label="start on" width="180px" bind:value={settings.clipping.autoStart} options={starts} onchange={saveSettings} />
+              <Select label="start on" width="180px" bind:value={settings.clipping.autoStart} options={clipStarts} onchange={saveSettings} />
             </Row>
             <Row label="hold in" hint="up to {memory >= 1000 ? `${(memory / 1000).toFixed(1)} gb` : `${memory} mb`} while clipping is active">
               <Select
@@ -109,7 +110,6 @@
           <h2>hotkeys</h2>
           <div class="panel">
             <Row label="save clip"><Hotkey label="save clip" bind:value={settings.clipping.saveKey} onchange={saveSettings} /></Row>
-            <Row label="start or stop"><Hotkey label="start or stop" bind:value={settings.clipping.startKey} onchange={saveSettings} /></Row>
             <Row label="turn clipping on or off"><Hotkey label="turn clipping on or off" bind:value={settings.clipping.toggleKey} onchange={saveSettings} /></Row>
           </div>
           <CaptureOptions bind:capture={settings.clipping.capture} />

@@ -171,30 +171,20 @@ impl Controller {
                     s.clipping.enabled = !s.clipping.enabled;
                     s.clipping.enabled
                 });
-                self.clipping.forced = None;
                 self.shared.notify(if on { "clipping on" } else { "clipping off" }, "", Some(if on { Sound::On } else { Sound::Off }));
             }
-            Action::StartStopRecording => {
-                self.start_or_stop(Kind::Recording);
-            }
-            Action::StartStopClipping => {
-                if !self.start_or_stop(Kind::Clip) {
-                    self.shared.notify("clipping stopped", "", Some(Sound::Off));
-                }
-            }
+            Action::StartStopRecording => self.start_or_stop_recording(),
             Action::SaveClip => self.save_clip(),
         }
     }
 
-    fn start_or_stop(&mut self, kind: Kind) -> bool {
-        let feature = self.feature_mut(kind);
-        let starting = feature.active.is_none();
-        feature.forced = Some(starting);
-        feature.retry_at = Instant::now();
+    fn start_or_stop_recording(&mut self) {
+        let starting = self.recording.active.is_none();
+        self.recording.forced = Some(starting);
+        self.recording.retry_at = Instant::now();
         if starting {
             self.stable_since = Instant::now() - Duration::from_secs(60);
         }
-        starting
     }
 
     fn edit_settings<T>(&self, change: impl FnOnce(&mut Settings) -> T) -> T {
@@ -214,9 +204,7 @@ impl Controller {
         if !same {
             self.launched = self.scanned;
             self.stable_since = Instant::now();
-            for feature in [&mut self.recording, &mut self.clipping] {
-                feature.forced = feature.forced.filter(|on| *on);
-            }
+            self.recording.forced = self.recording.forced.filter(|on| *on);
             if let Some(game) = &found {
                 log::info!("game found: {} ({})", game.name, game.exe);
                 if !rules.contains_key(&game.key) {
@@ -247,8 +235,8 @@ impl Controller {
             Some(true) => {
                 return match feature.active.as_ref().map(|a| a.game.clone()) {
                     Some(Some(game)) => (self.game.as_ref().is_some_and(|g| g.pid == game.pid)).then_some(Some(game)),
-                    Some(None) if recording => Some(None),
-                    _ => Some(self.game.clone()),
+                    Some(None) => Some(None),
+                    None => Some(self.game.clone()),
                 };
             }
             None => {}
@@ -303,7 +291,6 @@ impl Controller {
             if matches && !restart {
                 continue;
             }
-            let by_hand = running.is_none() && feature.forced == Some(true);
             if running.is_some() {
                 self.stop(kind, false);
                 if wanted.is_none() {
@@ -314,11 +301,7 @@ impl Controller {
             if let Some(game) = wanted {
                 let ready = game.is_none() || self.stable_since.elapsed() > Duration::from_secs(3);
                 if ready && Instant::now() >= self.feature(kind).retry_at {
-                    let name = game.as_ref().map_or(DESKTOP, |g| g.name.as_str()).to_string();
                     self.start(kind, game, &settings);
-                    if kind == Kind::Clip && by_hand && self.clipping.active.is_some() {
-                        self.shared.notify("clipping", &name, Some(Sound::On));
-                    }
                 }
             }
         }
@@ -442,13 +425,8 @@ impl Controller {
     fn save_clip(&mut self) {
         let settings = self.shared.settings.lock().clone();
         let Some(active) = &self.clipping.active else {
-            let reason = match &settings.clipping {
-                c if !c.enabled => "clipping is off".into(),
-                c if c.auto_start != AutoStart::Off => "no game is open".into(),
-                c if c.start_key.is_empty() => "clipping has no start key".into(),
-                c => format!("press {} to start clipping", c.start_key),
-            };
-            self.shared.notify("nothing to clip", &reason, None);
+            let reason = if settings.clipping.enabled { "no game is open" } else { "clipping is off" };
+            self.shared.notify("nothing to clip", reason, None);
             return;
         };
         let length = settings.clipping.length as f64;

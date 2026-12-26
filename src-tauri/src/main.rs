@@ -105,7 +105,6 @@ pub fn bind_hotkeys(settings: &Settings) {
         (&settings.recording.toggle_key, Action::ToggleRecording),
         (&settings.recording.start_key, Action::StartStopRecording),
         (&settings.clipping.toggle_key, Action::ToggleClipping),
-        (&settings.clipping.start_key, Action::StartStopClipping),
         (&settings.clipping.save_key, Action::SaveClip),
     ]);
 }

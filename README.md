@@ -36,7 +36,6 @@ sawthat looks for a new version on github when its window opens and every few ho
 | key | action |
 | --- | --- |
 | f8 | save clip |
-| alt+f8 | start or stop clipping |
 | ctrl+f8 | clipping on or off |
 | f9 | start or stop recording |
 | ctrl+f9 | recording on or off |
@@ -85,7 +84,7 @@ src-tauri/vendor/ffmpeg/include    libav* headers
 src-tauri/vendor/ffmpeg/LICENSE.txt
 ```
 
-sawthat 0.1.0 comes with ffmpeg `N-126168-gb16b5f2a01-20260815`, which is under the gpl v3.0. its source is at [ffmpeg.org](https://ffmpeg.org).
+sawthat comes with ffmpeg `N-126168-gb16b5f2a01-20260815`, which is under the gpl v3.0. its source is at [ffmpeg.org](https://ffmpeg.org).
 
 ## links
 

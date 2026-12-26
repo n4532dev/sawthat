@@ -15,7 +15,6 @@ pub enum Action {
     ToggleRecording,
     StartStopRecording,
     ToggleClipping,
-    StartStopClipping,
     SaveClip,
 }
 

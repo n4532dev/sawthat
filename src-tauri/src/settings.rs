@@ -109,7 +109,6 @@ pub struct Clipping {
     pub capture: Capture,
     pub audio: Audio,
     pub toggle_key: String,
-    pub start_key: String,
     pub save_key: String,
 }
 
@@ -123,7 +122,6 @@ impl Default for Clipping {
             capture: Capture::default(),
             audio: Audio::default(),
             toggle_key: "ctrl+f8".into(),
-            start_key: "alt+f8".into(),
             save_key: "f8".into(),
         }
     }
@@ -219,6 +217,10 @@ impl Settings {
 
     pub fn tidy(&mut self) {
         self.clipping.length = self.clipping.length.clamp(5, 1200);
+        // clipping has no start key, so nothing could ever start it
+        if self.clipping.auto_start == AutoStart::Off {
+            self.clipping.auto_start = AutoStart::GameDetected;
+        }
         self.general.sound_volume = self.general.sound_volume.clamp(0.0, 1.0);
         for (capture, audio) in [(&mut self.recording.capture, &mut self.recording.audio), (&mut self.clipping.capture, &mut self.clipping.audio)] {
             capture.fps = capture.fps.clamp(15, 240);
@@ -247,4 +249,19 @@ pub fn write_atomic(file: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&temp, bytes)?;
     fs::rename(&temp, file)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipping_from_before_the_start_key_was_removed_still_starts() {
+        let old = r#"{"recording":{"autoStart":"off"},"clipping":{"autoStart":"off","startKey":"alt+f8","saveKey":"num 8"}}"#;
+        let mut settings: Settings = serde_json::from_str(old).unwrap();
+        settings.tidy();
+        assert_eq!(settings.clipping.auto_start, AutoStart::GameDetected);
+        assert_eq!(settings.clipping.save_key, "num 8");
+        assert_eq!(settings.recording.auto_start, AutoStart::Off);
+    }
 }
