@@ -1,12 +1,13 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import { api, type Item } from '../api'
+  import { api, type Edit, type Item } from '../api'
   import { clock } from '../format'
   import { attempt } from '../state.svelte'
   import Modal from '../ui/Modal.svelte'
   import Select from '../ui/Select.svelte'
   import Toggle from '../ui/Toggle.svelte'
   import type { Edits } from './edits.svelte'
+  import { render } from './overlays'
 
   let { item, edits, onclose }: { item: Item; edits: Edits; onclose: () => void } = $props()
 
@@ -24,9 +25,14 @@
   ])
   const limits = [0, 10, 25, 50, 100, 500].map((mb) => ({ value: mb, label: mb ? `under ${mb} mb` : 'no limit' }))
 
+  async function send(edit: Edit) {
+    const overlays = await Promise.all(edit.overlays.map((o) => render(o, item.width, item.height)))
+    await api.exportVideo({ id: item.id, title, height, maxSize, separate, ...edit, overlays: overlays.filter((o) => o !== null) })
+  }
+
   async function run() {
     onclose()
-    await attempt(api.exportVideo({ id: item.id, title, height, maxSize, separate, ...edits.snapshot() }))
+    await attempt(send(edits.snapshot()))
   }
 </script>
 

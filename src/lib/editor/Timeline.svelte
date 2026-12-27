@@ -13,11 +13,13 @@
     time: number
     span: number
     onseek: (time: number) => void
+    ontransition: (index: number) => void
   }
-  let { item, tracks, edits, time, span = $bindable(), onseek }: Props = $props()
+  let { item, tracks, edits, time, span = $bindable(), onseek, ontransition }: Props = $props()
 
   const rulerHeight = 22
   const videoHeight = 46
+  const rowHeight = 23
   const audioHeight = 38
   const cornerRadius = 6
   const peaksPerSecond = 48000 / 1024
@@ -28,10 +30,30 @@
   let start = $state(0)
   let peaks = $state.raw<Uint8Array[]>([])
   let strip = $state.raw<HTMLImageElement | null>(null)
-  let drag: { kind: 'seek' } | { kind: 'trim'; index: number; side: 0 | 1 } | null = null
+  let drag: { kind: 'seek' } | { kind: 'trim'; index: number; side: 0 | 1 } | { kind: 'move'; index: number; from: number; offset: number; moved: boolean } | { kind: 'edge'; index: number; side: 0 | 1 } | null = null
   let muted: number[] = []
 
-  const height = $derived(rulerHeight + videoHeight + 6 + tracks.length * audioHeight)
+  const rows = $derived.by(() => {
+    const ends: number[] = []
+    const placed: number[] = []
+    const order = edits.overlays.map((o, i) => ({ o, i })).sort((a, b) => a.o.start - b.o.start)
+    for (const { o, i } of order) {
+      const free = ends.findIndex((end) => end <= o.start)
+      placed[i] = free < 0 ? ends.length : free
+      ends[placed[i]] = o.end
+    }
+    return { placed, count: ends.length }
+  })
+  const videoTop = $derived(rulerHeight + rows.count * rowHeight)
+  const height = $derived(videoTop + videoHeight + 6 + tracks.length * audioHeight)
+  const joins = $derived(
+    edits.transitions.map((transition, i) => {
+      const before = edits.segments[i - 1]?.[1]
+      const after = edits.segments[i]?.[0]
+      const at = before === undefined ? x(after) + 14 : after === undefined ? x(before) - 14 : (x(before) + x(after)) / 2
+      return { transition, before, after, at, length: edits.overlap(i) }
+    }),
+  )
   const x = (t: number) => ((t - start) / span) * width
   const clampStart = (s: number) => Math.max(0, Math.min(item.duration - span, s))
 
@@ -73,7 +95,7 @@
 
   function segmentShapes() {
     const shapes = new Path2D()
-    for (const [a, b] of edits.segments) shapes.roundRect(x(a), rulerHeight, x(b) - x(a), height - rulerHeight, cornerRadius)
+    for (const [a, b] of edits.segments) shapes.roundRect(x(a), videoTop, x(b) - x(a), height - videoTop, cornerRadius)
     return shapes
   }
 
@@ -84,7 +106,7 @@
 
   function fadeGaps(g: CanvasRenderingContext2D) {
     const outside = new Path2D()
-    outside.rect(0, rulerHeight, width, height - rulerHeight)
+    outside.rect(0, videoTop, width, height - videoTop)
     outside.addPath(segmentShapes())
     g.globalCompositeOperation = 'destination-out'
     g.fillStyle = 'rgb(0 0 0 / 0.84)'
@@ -113,13 +135,13 @@
       const t = start + ((left + tile / 2) / width) * span
       if (t > item.duration + (tile / width) * span) break
       const frame = Math.min(stripFrames - 1, Math.max(0, Math.floor((t / item.duration) * stripFrames)))
-      g.drawImage(strip, frame * w, 0, w, strip.height, left, rulerHeight, tile, videoHeight)
+      g.drawImage(strip, frame * w, 0, w, strip.height, left, videoTop, tile, videoHeight)
     }
   }
 
   function drawWave(g: CanvasRenderingContext2D, i: number) {
     const data = peaks[i]
-    const middle = rulerHeight + videoHeight + 6 + i * audioHeight + audioHeight / 2
+    const middle = videoTop + videoHeight + 6 + i * audioHeight + audioHeight / 2
     g.fillStyle = '#222'
     g.fillRect(0, middle, width, 1)
     if (!data) return
@@ -141,25 +163,46 @@
     return Math.max(0, Math.min(item.duration, start + ((e.clientX - box.left) / width) * span))
   }
 
-  function snap(t: number) {
+  function snap(t: number, ...others: number[]) {
     const near = (span / width) * 7
-    return [time, 0, item.duration].find((s) => Math.abs(s - t) < near) ?? t
+    return [time, 0, item.duration, ...others].find((s) => Math.abs(s - t) < near) ?? t
+  }
+
+  function dragOverlay(target: HTMLElement, t: number) {
+    const index = Number(target.closest<HTMLElement>('[data-overlay]')!.dataset.overlay)
+    const { side } = target.dataset
+    edits.mark()
+    edits.select('overlay', index)
+    if (side) drag = { kind: 'edge', index, side: Number(side) as 0 | 1 }
+    else drag = { kind: 'move', index, from: t, offset: t - edits.overlays[index].start, moved: false }
+  }
+
+  function moveOverlay(index: number, start: number) {
+    const o = edits.overlays[index]
+    const length = o.end - o.start
+    const cuts = edits.segments.flat()
+    const snapped = snap(start, ...cuts)
+    edits.moveOverlay(index, snapped === start ? snap(start + length, ...cuts) - length : snapped)
   }
 
   function down(e: PointerEvent) {
     if (e.button !== 0) return
-    const handle = (e.target as HTMLElement).dataset
+    const target = e.target as HTMLElement
+    if (target.closest('.join')) return
+    const handle = target.dataset
     area.setPointerCapture(e.pointerId)
+    if (target.closest('[data-overlay]')) return dragOverlay(target, timeAt(e))
     if (handle.side) {
       edits.mark()
-      edits.selected = Number(handle.index)
+      edits.select('segment', Number(handle.index))
       drag = { kind: 'trim', index: Number(handle.index), side: Number(handle.side) as 0 | 1 }
       return
     }
     const t = timeAt(e)
-    const inRuler = e.clientY - area.getBoundingClientRect().top < rulerHeight
+    const inLanes = e.clientY - area.getBoundingClientRect().top >= videoTop
     const hit = edits.at(t)
-    edits.selected = inRuler || hit < 0 ? null : hit
+    if (inLanes && hit >= 0) edits.select('segment', hit)
+    else edits.selected = null
     drag = { kind: 'seek' }
     onseek(t)
   }
@@ -167,11 +210,21 @@
   function move(e: PointerEvent) {
     if (!drag) return
     if (drag.kind === 'seek') return onseek(timeAt(e))
-    edits.trim(drag.index, drag.side, snap(timeAt(e)))
+    const t = timeAt(e)
+    if (drag.kind === 'trim') edits.trim(drag.index, drag.side, snap(t))
+    else if (drag.kind === 'edge') edits.trimOverlay(drag.index, drag.side, snap(t, ...edits.segments.flat()))
+    else {
+      drag.moved ||= Math.abs(x(t) - x(drag.from)) > 3
+      if (drag.moved) moveOverlay(drag.index, t - drag.offset)
+    }
   }
 
   function up() {
     if (drag?.kind === 'trim') onseek(Math.max(0, edits.segments[drag.index][drag.side] - (drag.side ? 1 / item.fps : 0)))
+    if (drag?.kind === 'move') {
+      const o = edits.overlays[drag.index]
+      if (time < o.start || time >= o.end) onseek(o.start)
+    }
     drag = null
   }
 
@@ -210,6 +263,7 @@
 
 <div class="timeline">
   <div class="heads" style:padding-top="{rulerHeight}px">
+    {#if rows.count}<div style:height="{rows.count * rowHeight}px"><span>elements</span></div>{/if}
     <div style:height="{videoHeight + 6}px"><span>video</span></div>
     {#each tracks as track, i}
       <div class="track" style:height="{audioHeight}px">
@@ -227,10 +281,38 @@
     <div class="area" style:height="{height}px" bind:this={area} bind:clientWidth={width} onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onwheel={wheel}>
       <canvas bind:this={canvas}></canvas>
       {#each edits.segments as [a, b], i}
-        <div class={['segment', { selected: edits.selected === i }]} style:left="{x(a)}px" style:width="{x(b) - x(a)}px" style:top="{rulerHeight}px">
+        <div class={['segment', { selected: edits.isSelected('segment', i) }]} style:left="{x(a)}px" style:width="{x(b) - x(a)}px" style:top="{videoTop}px">
           <i data-index={i} data-side="0"></i>
           <i data-index={i} data-side="1"></i>
         </div>
+      {/each}
+      {#each edits.overlays as o, i}
+        <button
+          class={['bar', { selected: edits.isSelected('overlay', i) }]}
+          data-overlay={i}
+          style:left="{x(o.start)}px"
+          style:width="{x(o.end) - x(o.start)}px"
+          style:top="{rulerHeight + rows.placed[i] * rowHeight}px"
+          onclick={(e) => !e.detail && edits.select('overlay', i)}
+        >
+          <Icon name={o.kind} size={12} />
+          <span>{o.text || o.kind}</span>
+          <i data-side="0"></i>
+          <i data-side="1"></i>
+        </button>
+      {/each}
+      {#each joins as { transition, before, after, at, length }, i}
+        {#if transition && before !== undefined}<div class="overlap out" style:left="{x(before - length)}px" style:width="{x(length) - x(0)}px" style:top="{videoTop}px" style:height="{videoHeight}px"></div>{/if}
+        {#if transition && after !== undefined}<div class="overlap" style:left="{x(after)}px" style:width="{x(length) - x(0)}px" style:top="{videoTop}px" style:height="{videoHeight}px"></div>{/if}
+        {#if transition || !edits.isEdge(i)}
+          <button
+            class={['join', { set: transition, selected: edits.isSelected('transition', i) }]}
+            style:left="{at}px"
+            style:top="{videoTop + videoHeight / 2}px"
+            {@attach tooltip(transition ? 'transition' : 'add transition')}
+            onclick={() => ontransition(i)}><Icon name={transition ? 'transition' : 'plus'} size={12} /></button
+          >
+        {/if}
       {/each}
       <div class="playhead" style:transform="translateX({x(time)}px)"></div>
     </div>
@@ -243,7 +325,7 @@
 <style>
   .timeline {
     display: flex;
-    max-height: 290px;
+    max-height: min(290px, 36vh);
     padding-bottom: 8px;
     overflow: hidden auto;
   }
@@ -268,6 +350,10 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     flex: none;
+  }
+
+  .heads span:only-child {
+    width: auto;
   }
 
   .volume {
@@ -347,6 +433,102 @@
 
   .selected i::after {
     background: var(--accent);
+  }
+
+  .bar {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+    padding: 0 10px;
+    font: 11px var(--mono);
+    color: var(--mid);
+    background: var(--raised);
+    border: 1px solid var(--line-strong);
+    overflow: hidden;
+    transition: none;
+  }
+
+  .bar:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+
+  .bar.selected {
+    color: var(--text);
+    border-color: var(--accent);
+  }
+
+  .bar:focus-visible {
+    outline-offset: -1px;
+  }
+
+  .bar > :global(svg) {
+    flex: none;
+  }
+
+  .bar span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-transform: none;
+    pointer-events: none;
+  }
+
+  .bar i {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 7px;
+    cursor: ew-resize;
+  }
+
+  .bar i:last-child {
+    left: auto;
+    right: 0;
+  }
+
+  .bar i:hover {
+    background: var(--dim);
+  }
+
+  .overlap {
+    position: absolute;
+    pointer-events: none;
+    background: linear-gradient(to bottom right, rgb(8 8 8 / 0.8) 50%, transparent 50.5%);
+  }
+
+  .overlap.out {
+    background: linear-gradient(to bottom left, rgb(8 8 8 / 0.8) 50%, transparent 50.5%);
+  }
+
+  .join {
+    position: absolute;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    margin: -10px;
+    color: var(--mid);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+  }
+
+  .join.set {
+    color: var(--text);
+  }
+
+  .join:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+
+  .join.selected {
+    color: var(--accent);
+    border-color: var(--accent);
   }
 
   .playhead {

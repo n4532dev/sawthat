@@ -19,6 +19,7 @@ use crate::devices::{self, AudioDevices, Display, Endpoint};
 use crate::engine::audio::{Mixer, SourceSpec, TrackSpec, RATE};
 use crate::engine::clock::{self, SECOND};
 use crate::engine::sink::{peaks_path, stem_path};
+use crate::fonts::{self, Font};
 use crate::hotkeys::{self, Action};
 use crate::installed::{self, Installed};
 use crate::library::{self, Item, Kind};
@@ -174,6 +175,13 @@ pub fn open_editor(app: State<App>, id: String) -> Reply<Vec<EditorTrack>> {
         .collect())
 }
 
+#[tauri::command(async)]
+pub fn import_image(app: State<App>, id: String, path: PathBuf) -> Reply<PathBuf> {
+    let library = &app.shared.library;
+    library.get(&id).map_err(text)?;
+    media::import_image(&path, &library.cache_dir(&id)).map_err(text)
+}
+
 #[tauri::command]
 pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply<String> {
     let shared = app.shared.clone();
@@ -187,9 +195,10 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
     shared.writing.lock().push(path.clone());
 
     let job_id = id.clone();
+    let work = std::env::temp_dir().join(format!("sawthat-{id}"));
     thread::spawn(move || {
         let mut state = ExportState { job: id.clone(), title: title.clone(), progress: 0.0, done: false, error: None, item: None };
-        let result = media::export(&source, &export, &path, &job, |progress| {
+        let result = media::export(&source, &export, &path, &work, &job, |progress| {
             state.progress = progress;
             let _ = handle.emit("export", state.clone());
         })
@@ -217,6 +226,7 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
             });
             Ok(())
         });
+        let _ = fs::remove_dir_all(&work);
         shared.writing.lock().retain(|p| *p != path);
         handle.state::<App>().exports.lock().remove(&id);
         state.done = true;
@@ -324,6 +334,11 @@ fn with_com<T>(work: impl FnOnce() -> T) -> T {
         }
         result
     }
+}
+
+#[tauri::command(async)]
+pub fn list_fonts() -> Reply<Vec<Font>> {
+    fonts::installed().map_err(text)
 }
 
 #[tauri::command(async)]

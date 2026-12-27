@@ -10,25 +10,35 @@
 </script>
 
 <script lang="ts">
+  import { open as openFile } from '@tauri-apps/plugin-dialog'
   import { untrack } from 'svelte'
-  import { api, type Crop, type EditorTrack, type Item } from '../api'
+  import { api, type Crop, type EditorTrack, type Item, type OverlayKind } from '../api'
   import { bytes, dayName, precise, timeOfDay } from '../format'
   import { app, attempt, notify } from '../state.svelte'
   import Icon from '../ui/Icon.svelte'
   import Modal from '../ui/Modal.svelte'
   import Slider from '../ui/Slider.svelte'
   import { tooltip } from '../ui/tooltip'
+  import Controls from './Controls.svelte'
   import CropBox from './CropBox.svelte'
+  import Drawing from './Drawing.svelte'
   import { Edits } from './edits.svelte'
   import ExportDialog from './ExportDialog.svelte'
+  import Handles from './Handles.svelte'
+  import Options from './Options.svelte'
+  import { create, isShown } from './overlays'
   import { Player } from './player.svelte'
   import Timeline from './Timeline.svelte'
+  import { layerStyle } from './transitions'
 
   let { item }: { item: Item } = $props()
 
+  const id = untrack(() => item.id)
   const edits = untrack(() => new Edits(item))
   let span = $state(untrack(() => item.duration))
-  let video: HTMLVideoElement
+  let stage: HTMLElement
+  let videos: HTMLVideoElement[] = $state([])
+  let options = $state<Options>()
   let player = $state<Player>()
   let tracks = $state<EditorTrack[]>([])
   let loading = $state(true)
@@ -39,12 +49,30 @@
   let volume = $state(master)
   let stageWidth = $state(0)
   let stageHeight = $state(0)
+  let fullscreenElement = $state<Element | null>()
+  let idle = $state(false)
+  let lastVolume = 1
 
   const long = $derived(item.duration >= 3600)
   const time = $derived(player?.time ?? 0)
   const whole: Crop = { x: 0, y: 0, w: 1, h: 1 }
   const view = $derived(cropping ? whole : (edits.crop ?? whole))
+  const frame = $derived(`width:${100 / view.w}%;height:${100 / view.h}%;left:${(-view.x / view.w) * 100}%;top:${(-view.y / view.h) * 100}%`)
   const zoomSpan = $derived(Math.log(item.duration / Math.min(1, item.duration)) || 1)
+
+  const full = $derived(!!fullscreenElement)
+  const aspect = $derived(item.width / item.height)
+  const blend = $derived(cropping ? null : edits.blend(time))
+
+  const layers = $derived(
+    [0, 1].map((deck) => {
+      const front = deck === (player?.front ?? 0)
+      const at = front ? time : blend?.other
+      if (at == null) return { time: 0, style: 'visibility:hidden', overlays: [] }
+      const style = blend ? layerStyle(blend.kind, blend.progress, front === blend.incoming, edits.isEdge(blend.index)) : ''
+      return { time: at, style, overlays: edits.overlays.filter((o) => isShown(o, at)) }
+    }),
+  )
 
   const box = $derived.by(() => {
     const aspect = (item.width * view.w) / (item.height * view.h)
@@ -53,15 +81,14 @@
   })
 
   $effect(() => {
-    const p = new Player(video, item)
+    const p = untrack(() => new Player(videos, item, edits))
     player = p
-    p.onframe = (t) => edits.next(t)
-    p.setMaster(volume)
+    p.setMaster(untrack(() => volume))
     api
-      .openEditor(item.id)
+      .openEditor(id)
       .then((found) => {
         tracks = found
-        p.connect(found, edits.volumes)
+        p.connect(found)
       })
       .catch((e) => notify(String(e)))
       .finally(() => (loading = false))
@@ -74,7 +101,6 @@
     player?.setMaster(volume)
   })
 
-  const id = untrack(() => item.id)
   let saving = 0
   let first = true
   $effect(() => {
@@ -107,9 +133,71 @@
     seek((Math.floor(time * item.fps + 0.01) + frames + 0.5) / item.fps)
   }
 
+  function skip(seconds: number) {
+    seek(full ? edits.toSource(edits.toOutput(time) + seconds) : time + seconds)
+  }
+
   function cut() {
-    if (edits.selected !== null) edits.remove(edits.selected)
-    else if (edits.at(time) >= 0) edits.remove(edits.at(time))
+    const { kind, index } = edits.selected ?? { kind: 'segment', index: edits.at(time) }
+    if (kind === 'overlay') edits.removeOverlay(index)
+    else if (kind === 'transition') edits.setTransition(index, null)
+    else if (index >= 0) edits.remove(index)
+  }
+
+  async function add(kind: OverlayKind) {
+    const start = edits.next(time) ?? edits.segments[0][0]
+    let path = ''
+    if (kind === 'image') {
+      const chosen = await openFile({ filters: [{ name: 'pictures', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'] }] })
+      if (!chosen) return
+      path = await api.importImage(id, chosen)
+    }
+    player?.pause()
+    cropping = false
+    edits.addOverlay(await create(kind, start, Math.min(item.duration, start + 3), edits.crop ?? whole, aspect, path))
+    if (start !== time) seek(start)
+    if (kind === 'text') options?.editText()
+  }
+
+  function addTransition() {
+    const ends = [edits.segments[0][0], ...edits.segments.map(([, b]) => b)]
+    const distance = ends.map((t, i) => Math.min(Math.abs(t - time), Math.abs((edits.segments[i]?.[0] ?? t) - time)))
+    pickTransition(distance.indexOf(Math.min(...distance)))
+  }
+
+  function pickTransition(index: number) {
+    if (edits.transitions[index]) edits.select('transition', index)
+    else edits.setTransition(index, { kind: edits.isEdge(index) ? 'fadeblack' : 'fade', duration: 0.5 })
+  }
+
+  function previewTransition(index: number) {
+    const before = edits.segments[index - 1]
+    seek(before ? Math.max(before[0], before[1] - edits.overlap(index) - 0.7) : edits.segments[0][0])
+    if (!player?.playing) player?.play()
+  }
+
+  function clickPicture() {
+    if (!full && edits.overlay) edits.selected = null
+    else toggle()
+  }
+
+  function toggleFullscreen() {
+    if (full) return document.exitFullscreen()
+    if (cropping) toggleCrop()
+    edits.selected = null
+    return stage.requestFullscreen()
+  }
+
+  function toggleMute() {
+    if (volume) lastVolume = volume
+    volume = volume ? 0 : lastVolume
+  }
+
+  let idleTimer = 0
+  function wake() {
+    idle = false
+    clearTimeout(idleTimer)
+    idleTimer = window.setTimeout(() => (idle = true), 2200)
   }
 
   const inPicture = (value: number | null) => (value === null ? null : (value * item.height) / item.width)
@@ -125,6 +213,7 @@
 
   function toggleCrop() {
     cropping = !cropping
+    edits.selected = null
     if (cropping && !edits.crop) edits.crop = { ...whole }
     if (!cropping && edits.crop && edits.crop.w > 0.999 && edits.crop.h > 0.999) edits.crop = null
   }
@@ -147,27 +236,46 @@
     await attempt(api.deleteItems([item.id]))
   }
 
+  function leave() {
+    if (cropping) toggleCrop()
+    else if (edits.overlay || edits.transition) edits.selected = null
+    else app.open = null
+  }
+
   function key(e: KeyboardEvent) {
-    if (exporting || deleting || document.activeElement instanceof HTMLInputElement) return
+    const focused = document.activeElement
+    if (exporting || deleting || focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) return
+    if (full) wake()
     const ctrl = e.ctrlKey
-    const actions: Record<string, () => void> = {
-      Space: toggle,
-      ArrowLeft: () => (e.shiftKey ? step(-1) : seek(time - 5)),
-      ArrowRight: () => (e.shiftKey ? step(1) : seek(time + 5)),
-      Comma: () => step(-1),
-      Period: () => step(1),
-      Home: () => seek(edits.segments[0][0]),
-      End: () => seek(edits.segments.at(-1)![1]),
+    const watching = {
+      ArrowUp: () => (volume = Math.min(1, volume + 0.05)),
+      ArrowDown: () => (volume = Math.max(0, volume - 0.05)),
+      KeyM: toggleMute,
+      Escape: toggleFullscreen,
+    }
+    const editing = {
       KeyS: () => edits.split(time),
       KeyI: () => edits.trimHere(0, time),
       KeyO: () => edits.trimHere(1, time),
+      KeyT: () => attempt(add('text')),
       KeyC: () => (ctrl ? attempt(api.copy([item.id])) : toggleCrop()),
       KeyE: () => (exporting = true),
       KeyZ: () => ctrl && (e.shiftKey ? edits.redo() : edits.undo()),
       KeyY: () => ctrl && edits.redo(),
       Delete: cut,
       Backspace: cut,
-      Escape: () => (cropping ? toggleCrop() : (app.open = null)),
+      Escape: leave,
+    }
+    const actions: Record<string, () => void> = {
+      Space: toggle,
+      ArrowLeft: () => (e.shiftKey ? step(-1) : skip(-5)),
+      ArrowRight: () => (e.shiftKey ? step(1) : skip(5)),
+      Comma: () => step(-1),
+      Period: () => step(1),
+      Home: () => seek(edits.segments[0][0]),
+      End: () => seek(edits.segments.at(-1)![1]),
+      KeyF: toggleFullscreen,
+      ...(full ? watching : editing),
     }
     if (!actions[e.code]) return
     e.preventDefault()
@@ -176,6 +284,7 @@
 </script>
 
 <svelte:window onkeydown={key} />
+<svelte:document bind:fullscreenElement />
 
 <div class="editor">
   <div class="head">
@@ -195,23 +304,42 @@
     <button class="button solid" onclick={() => (exporting = true)}>export</button>
   </div>
 
-  <div class="stage">
+  <div class={['stage', { full, idle: idle && player?.playing }]} role="presentation" bind:this={stage} onpointermove={wake}>
     <div class="fit" bind:clientWidth={stageWidth} bind:clientHeight={stageHeight}>
       <div class={['picture', { cropping }]} style:width="{box.width}px" style:height="{box.height}px">
-        <video
-          bind:this={video}
-          preload="auto"
-          disablepictureinpicture
-          onclick={toggle}
-          style:width="{100 / view.w}%"
-          style:height="{100 / view.h}%"
-          style:left="{(-view.x / view.w) * 100}%"
-          style:top="{(-view.y / view.h) * 100}%"
-        ></video>
-        {#if cropping && edits.crop}<CropBox bind:crop={edits.crop} {ratio} onstart={() => edits.mark()} />{/if}
+        <div class={['screen', { white: blend?.kind === 'fadewhite' }]}>
+          {#each layers as layer, deck}
+            <div class="layer" style={layer.style}>
+              <div class="frame" style={frame}>
+                <video bind:this={videos[deck]} preload="auto" disablepictureinpicture onclick={clickPicture} ondblclick={toggleFullscreen}></video>
+                {#each layer.overlays as overlay (overlay)}
+                  <Drawing {overlay} time={layer.time} steady={overlay === edits.overlay && !player?.playing} width={box.width / view.w} height={box.height / view.h} />
+                {/each}
+              </div>
+            </div>
+          {/each}
+        </div>
+        {#if cropping && edits.crop}
+          <CropBox bind:crop={edits.crop} {ratio} onstart={() => edits.mark()} />
+        {:else if !full && !player?.playing}
+          <div class="frame over" style={frame}><Handles {edits} {time} {view} onedit={() => options?.editText()} /></div>
+        {/if}
       </div>
       {#if player?.failed}<p class="failed">this video could not be played. it may be damaged, or use a codec windows cannot decode.</p>{/if}
     </div>
+    {#if full}
+      <Controls
+        time={edits.toOutput(time)}
+        length={edits.length}
+        playing={!!player?.playing}
+        hidden={idle && !!player?.playing}
+        bind:volume
+        ontoggle={toggle}
+        onseek={(t) => seek(edits.toSource(t))}
+        onmute={toggleMute}
+        onexit={toggleFullscreen}
+      />
+    {/if}
   </div>
 
   {#if cropping}
@@ -223,6 +351,8 @@
       <button class="link" onclick={clearCrop}>remove crop</button>
       <button class="link on" onclick={toggleCrop}>done</button>
     </div>
+  {:else}
+    <Options bind:this={options} {edits} {aspect} onadd={(kind) => attempt(add(kind))} ontransition={addTransition} onpreview={previewTransition} />
   {/if}
 
   <div class="transport">
@@ -233,23 +363,24 @@
     </div>
     <div class="play">
       <button class="icon-button" {@attach tooltip('previous frame|,')} onclick={() => step(-1)}><Icon name="stepBack" /></button>
-      <button class="icon-button" {@attach tooltip('back 5 seconds|left')} onclick={() => seek(time - 5)}><Icon name="jumpBack" /></button>
+      <button class="icon-button" {@attach tooltip('back 5 seconds|left')} onclick={() => skip(-5)}><Icon name="jumpBack" /></button>
       <button class="icon-button main" {@attach tooltip(player?.playing ? 'pause|space' : 'play|space')} onclick={toggle}><Icon name={player?.playing ? 'pause' : 'play'} /></button>
-      <button class="icon-button" {@attach tooltip('forward 5 seconds|right')} onclick={() => seek(time + 5)}><Icon name="jumpForward" /></button>
+      <button class="icon-button" {@attach tooltip('forward 5 seconds|right')} onclick={() => skip(5)}><Icon name="jumpForward" /></button>
       <button class="icon-button" {@attach tooltip('next frame|.')} onclick={() => step(1)}><Icon name="stepForward" /></button>
     </div>
     <div class="side tools">
       <button class="icon-button" {@attach tooltip('split|s')} disabled={!edits.canSplit(time)} onclick={() => edits.split(time)}><Icon name="split" /></button>
-      <button class="icon-button" {@attach tooltip('cut selected part|del')} disabled={edits.segments.length < 2} onclick={cut}><Icon name="trash" /></button>
+      <button class="icon-button" {@attach tooltip('delete selected|del')} disabled={edits.segments.length < 2 && !edits.overlay && !edits.transition} onclick={cut}><Icon name="trash" /></button>
       <button class={['icon-button', { on: cropping }]} {@attach tooltip('crop|c')} onclick={toggleCrop}><Icon name="crop" /></button>
       <button class="icon-button" {@attach tooltip('undo|ctrl z')} disabled={!edits.canUndo} onclick={() => edits.undo()}><Icon name="undo" /></button>
       <button class="icon-button" {@attach tooltip('redo|ctrl y')} disabled={!edits.canRedo} onclick={() => edits.redo()}><Icon name="redo" /></button>
+      <button class="icon-button" {@attach tooltip('fullscreen|f')} onclick={toggleFullscreen}><Icon name="fullscreen" /></button>
       <label>zoom <Slider label="timeline zoom" bind:value={() => Math.log(item.duration / span) / zoomSpan, (v) => (span = item.duration / Math.exp(v * zoomSpan))} /></label>
       <label>volume <Slider label="playback volume" bind:value={volume} reset={1} /></label>
     </div>
   </div>
 
-  <Timeline {item} {tracks} {edits} {time} bind:span onseek={seek} />
+  <Timeline {item} {tracks} {edits} {time} bind:span onseek={seek} ontransition={pickTransition} />
 </div>
 
 {#if exporting}<ExportDialog {item} {edits} onclose={() => (exporting = false)} />{/if}
@@ -322,23 +453,59 @@
     position: relative;
   }
 
+  .full {
+    padding: 0;
+    background: #000;
+  }
+
+  .full.idle {
+    cursor: none;
+  }
+
   .picture {
     position: relative;
+  }
+
+  .screen {
+    position: absolute;
+    inset: 0;
     overflow: hidden;
     background: #000;
     border-radius: var(--round-large);
   }
 
-  .cropping {
-    overflow: visible;
-    clip-path: inset(-10px);
+  .screen.white {
+    background: #fff;
+  }
+
+  .full .screen,
+  .cropping .screen {
     border-radius: 0;
   }
 
-  video {
+  .cropping {
+    clip-path: inset(-10px);
+  }
+
+  .layer {
     position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+
+  .frame {
+    position: absolute;
+  }
+
+  .over {
+    pointer-events: none;
+  }
+
+  video {
+    display: block;
+    width: 100%;
+    height: 100%;
     object-fit: fill;
-    max-width: none;
   }
 
   .failed {
@@ -349,6 +516,7 @@
   }
 
   .cropbar {
+    flex: none;
     display: flex;
     justify-content: center;
     align-items: center;

@@ -4,6 +4,7 @@ mod commands;
 mod controller;
 mod devices;
 mod engine;
+mod fonts;
 mod games;
 mod hotkeys;
 mod installed;
@@ -193,6 +194,7 @@ fn main() {
             commands::update_item,
             commands::delete_items,
             commands::open_editor,
+            commands::import_image,
             commands::export_video,
             commands::cancel_export,
             commands::reveal_item,
@@ -208,6 +210,7 @@ fn main() {
             commands::learn_hotkey,
             commands::import_sound,
             commands::play_sound,
+            commands::list_fonts,
             commands::list_games,
             commands::get_shortcuts,
             commands::set_shortcut,

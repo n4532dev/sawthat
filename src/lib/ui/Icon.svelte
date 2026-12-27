@@ -22,6 +22,17 @@
     stepForward: 'M5.5 4l4 4-4 4M11.5 4v8',
     jumpBack: 'M8 4 4 8l4 4M12.5 4l-4 4 4 4',
     jumpForward: 'M8 4l4 4-4 4M3.5 4l4 4-4 4',
+    fullscreen: 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
+    shrink: 'M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5',
+    text: 'M3 5V3h10v2M8 3v10M6 13h4',
+    image: 'M2.5 3.5h11v9h-11zM2.5 10.5l3-3 3 3 2-2 3 3M10 6.5h1',
+    box: 'M2.5 4h11v8h-11z',
+    circle: 'M8 13.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11Z',
+    arrow: 'M2.5 8h11M9.5 4l4 4-4 4',
+    blur: 'M8 2.5s4 4 4 7a4 4 0 0 1-8 0c0-3 4-7 4-7ZM8 11.5a2 2 0 0 1-2-2',
+    transition: 'M2.5 3.5v9L8 8zM13.5 3.5v9L8 8z',
+    front: 'M2.5 2.5h7v7h-7zM12 6.5h1.5v7h-7V12',
+    rotate: 'M12.5 8a4.5 4.5 0 1 1-1.5-3.4M11.5 2v3h-3',
   }
   const solid = {
     play: 'M4.5 2.5v11l9-5.5z',

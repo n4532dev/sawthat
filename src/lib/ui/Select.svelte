@@ -4,6 +4,7 @@
     label: string
     hint?: string
     group?: string
+    font?: string
   }
 </script>
 
@@ -120,7 +121,7 @@
       {/if}
       <div class={['option', { active: i === active }]} role="option" tabindex="-1" aria-selected={option.value === value} onpointermove={() => (active = i)} onclick={() => pick(option)}>
         <span>{option.label}</span>
-        {#if option.hint}<small>{option.hint}</small>{/if}
+        {#if option.hint}<small style:font={option.font} style:text-transform={option.font && 'none'}>{option.hint}</small>{/if}
         {#if option.value === value && !trigger}<Icon name="check" size={13} />{/if}
       </div>
     {:else}

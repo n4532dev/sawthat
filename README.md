@@ -15,6 +15,9 @@ free game recorder for windows. press a key and the last moments of your game ar
 - **separate audio tracks:** game, chat and mic each get their own, and you can add other apps and devices
 - **audio filters:** noise removal, noise gate, compressor, auto gain and more for every source, plus echo removal for your mic
 - **editor:** split, cut, crop to 9:16, 1:1, 4:5 or 16:9, set the volume of each track, and export under a size limit such as 10 mb
+- **transitions:** crossfade, fades through black or white, zoom, slides, covers, wipes, circles, doors and more between cuts, plus a fade at the start and end
+- **elements:** put text in any font on your pc, pictures, boxes, circles, arrows and blur on the video, and choose when each one shows
+- **fullscreen:** watch the edited video in a plain player before you export it
 - **quality:** up to 4k and 144 fps, in h.264, h.265 or av1, encoded on nvidia, amd or intel graphics cards
 
 ## install

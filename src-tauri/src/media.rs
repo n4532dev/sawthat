@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
+use base64::prelude::{Engine, BASE64_STANDARD};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
@@ -13,7 +14,7 @@ use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_W
 use crate::devices;
 use crate::engine::av::AUDIO_FRAME;
 use crate::engine::sink::{peaks_path, stem_path};
-use crate::library::Item;
+use crate::library::{new_id, Item};
 use crate::settings::Keep;
 
 pub const STRIP_FRAMES: usize = 24;
@@ -196,6 +197,61 @@ pub struct Crop {
     pub h: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransitionKind {
+    Fade,
+    FadeBlack,
+    FadeWhite,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    SmoothLeft,
+    SmoothRight,
+    SmoothUp,
+    SmoothDown,
+    CoverLeft,
+    CoverRight,
+    CoverUp,
+    CoverDown,
+    RevealLeft,
+    RevealRight,
+    RevealUp,
+    RevealDown,
+    ZoomIn,
+    CircleOpen,
+    CircleClose,
+    VertOpen,
+    VertClose,
+    HorzOpen,
+    HorzClose,
+    Radial,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    pub duration: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Overlay {
+    pub start: f64,
+    pub end: f64,
+    pub fade: f64,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub blur: f64,
+    pub image: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Export {
@@ -204,9 +260,29 @@ pub struct Export {
     pub segments: Vec<(f64, f64)>,
     pub crop: Option<Crop>,
     pub volumes: Vec<f64>,
+    pub transitions: Vec<Option<Transition>>,
+    pub overlays: Vec<Overlay>,
     pub height: u32,
     pub separate: bool,
     pub max_size: f64,
+}
+
+impl Export {
+    fn segment_length(&self, i: usize) -> f64 {
+        self.segments.get(i).map_or(f64::INFINITY, |(a, b)| b - a)
+    }
+
+    fn transition(&self, i: usize) -> Option<Transition> {
+        let transition = self.transitions.get(i).copied().flatten()?;
+        let before = i.checked_sub(1).map_or(f64::INFINITY, |i| self.segment_length(i));
+        let duration = transition.duration.min(before / 2.0).min(self.segment_length(i) / 2.0);
+        (duration > 0.0).then_some(Transition { duration, ..transition })
+    }
+
+    fn length(&self) -> f64 {
+        let overlaps: f64 = (1..self.segments.len()).filter_map(|i| self.transition(i)).map(|t| t.duration).sum();
+        self.segments.iter().map(|(a, b)| b - a).sum::<f64>() - overlaps
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -248,22 +324,99 @@ fn output_size(item: &Item, export: &Export) -> (u32, u32, String) {
     (out_w, out_h, format!("crop={w}:{h}:{x}:{y}"))
 }
 
+fn overlay_filter(item: &Item, export: &Export, i: usize) -> String {
+    let (start, end) = export.segments[i];
+    let mut graph = format!("[{i}:v]setpts=PTS-STARTPTS+{start:.4}/TB[o{i}];");
+    let mut last = format!("o{i}");
+    let mut input = export.segments.len();
+    for (n, o) in export.overlays.iter().enumerate() {
+        let image = o.image.is_some().then_some(input);
+        input += o.image.is_some() as usize;
+        if o.start >= end || o.end <= start {
+            continue;
+        }
+        let place = format!("{}:{}:enable='gte(t,{:.4})*lt(t,{:.4})'", o.x, o.y, o.start, o.end);
+        let next = format!("o{i}_{n}");
+        if let Some(image) = image {
+            graph += &format!("[{image}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p");
+            let fade = o.fade.min((o.end - o.start) / 2.0);
+            if fade > 0.0 {
+                // a fade that starts at 0 counts from the first frame instead of from its own start
+                let (fade_in, fade_out) = (o.start.max(0.001), o.end - fade);
+                graph += &format!(",loop=-1:1,settb=AVTB,setpts=N/{}/TB+{start:.4}/TB", item.fps);
+                graph += &format!(",fade=in:st={fade_in:.4}:d={fade:.4}:alpha=1,fade=out:st={fade_out:.4}:d={fade:.4}:alpha=1");
+            }
+            graph += &format!("[p{next}];[{last}][p{next}]overlay={place}:shortest={}[{next}];", (fade > 0.0) as u8);
+        } else {
+            let area = format!("{}:{}:{}:{}", o.w, o.h, o.x, o.y);
+            graph += &format!("[{last}]split[a{next}][b{next}];[b{next}]crop={area},gblur={:.2}:steps=3[p{next}];[a{next}][p{next}]overlay={place}[{next}];", o.blur);
+        }
+        last = next;
+    }
+    graph + &format!("[{last}]")
+}
+
 fn export_filter(item: &Item, export: &Export) -> (String, Vec<String>) {
     let (w, h, crop) = output_size(item, export);
     let stems: Vec<usize> = if item.tracks.len() > 1 { (1..item.tracks.len()).collect() } else { (0..item.tracks.len()).collect() };
+    let count = export.segments.len();
     let mut graph = String::new();
-    let mut joined = String::new();
-    for i in 0..export.segments.len() {
-        graph += &format!("[{i}:v]{crop},scale={w}:{h}:flags=lanczos,setsar=1,setpts=PTS-STARTPTS[v{i}];");
-        joined += &format!("[v{i}]");
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for i in 0..count {
+        match runs.last_mut() {
+            Some(run) if export.transition(i).is_none() => run.push(i),
+            _ => runs.push(vec![i]),
+        }
+        let length = export.segment_length(i);
+        graph += &overlay_filter(item, export, i);
+        graph += &format!("{crop},scale={w}:{h}:flags=lanczos,setsar=1,setpts=PTS-STARTPTS,fps={}[v{i}];", item.fps);
         for (k, stream) in stems.iter().enumerate() {
             let volume = export.volumes.get(k).copied().unwrap_or(1.0).clamp(0.0, 4.0);
-            graph += &format!("[{i}:a:{stream}]aresample=async=1:first_pts=0,volume={volume:.3}[a{i}_{k}];");
-            joined += &format!("[a{i}_{k}]");
+            graph += &format!("[{i}:a:{stream}]aresample=async=1:first_pts=0,volume={volume:.3},apad=whole_dur={length:.4},atrim=end={length:.4}[a{i}_{k}];");
         }
     }
+
+    for (r, run) in runs.iter().enumerate() {
+        for i in run {
+            graph += &format!("[v{i}]");
+            graph.extend((0..stems.len()).map(|k| format!("[a{i}_{k}]")));
+        }
+        graph += &format!("concat=n={}:v=1:a={}[c{r}]", run.len(), stems.len());
+        graph.extend((0..stems.len()).map(|k| format!("[d{r}_{k}]")));
+        graph += &format!(";[c{r}]fps={},settb=AVTB[r{r}];", item.fps);
+    }
+
+    let run_length = |run: &[usize]| run.iter().map(|i| export.segment_length(*i)).sum::<f64>();
+    let mut length = run_length(&runs[0]);
+    let mut picture = "r0".to_string();
+    let mut sounds: Vec<String> = (0..stems.len()).map(|k| format!("d0_{k}")).collect();
+    for (r, run) in runs.iter().enumerate().skip(1) {
+        let Some(Transition { kind, duration }) = export.transition(run[0]) else { continue };
+        let name = format!("{kind:?}").to_lowercase();
+        graph += &format!("[{picture}][r{r}]xfade={name}:{duration:.4}:{:.4}[x{r}];", length - duration);
+        picture = format!("x{r}");
+        for (k, sound) in sounds.iter_mut().enumerate() {
+            graph += &format!("[{sound}][d{r}_{k}]acrossfade=d={duration:.4}[y{r}_{k}];");
+            *sound = format!("y{r}_{k}");
+        }
+        length += run_length(run) - duration;
+    }
+
+    let mut picture_fades = vec!["null".to_string()];
+    let mut sound_fades = vec!["anull".to_string()];
+    for (way, edge) in [("in", 0), ("out", count)] {
+        let Some(Transition { kind, duration }) = export.transition(edge) else { continue };
+        let at = if edge == 0 { 0.0 } else { length - duration };
+        let color = if kind == TransitionKind::FadeWhite { "white" } else { "black" };
+        picture_fades.push(format!("fade={way}:st={at:.4}:d={duration:.4}:color={color}"));
+        sound_fades.push(format!("afade={way}:st={at:.4}:d={duration:.4}"));
+    }
+    graph += &format!("[{picture}]{}[v]", picture_fades.join(","));
+    for (k, sound) in sounds.iter().enumerate() {
+        graph += &format!(";[{sound}]{}[t{k}]", sound_fades.join(","));
+    }
+
     let outs: String = (0..stems.len()).map(|k| format!("[t{k}]")).collect();
-    graph += &format!("{joined}concat=n={}:v=1:a={}[v]{outs}", export.segments.len(), stems.len());
     match stems.len() {
         0 => (graph, vec![]),
         1 => (graph + ";[t0]alimiter=limit=0.97:level=0[mix]", vec!["[mix]".into()]),
@@ -277,6 +430,16 @@ fn export_filter(item: &Item, export: &Export) -> (String, Vec<String>) {
         }
         n => (graph + &format!(";{outs}amix=inputs={n}:normalize=0,alimiter=limit=0.97:level=0[mix]"), vec!["[mix]".into()]),
     }
+}
+
+fn write_images(export: &Export, dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for image in export.overlays.iter().filter_map(|o| o.image.as_ref()) {
+        let path = dir.join(format!("{}.png", paths.len()));
+        fs::write(&path, BASE64_STANDARD.decode(image).context("an element could not be read")?)?;
+        paths.push(path);
+    }
+    Ok(paths)
 }
 
 fn video_args(encoder: &str, bitrate: Option<u64>) -> Vec<String> {
@@ -314,12 +477,16 @@ fn export_encoders() -> Vec<&'static str> {
     }
 }
 
-pub fn export(item: &Item, export: &Export, out: &Path, job: &Job, mut progress: impl FnMut(f64)) -> Result<Vec<String>> {
+pub fn export(item: &Item, export: &Export, out: &Path, work: &Path, job: &Job, mut progress: impl FnMut(f64)) -> Result<Vec<String>> {
     if export.segments.is_empty() {
         bail!("there is nothing left to export");
     }
-    let total: f64 = export.segments.iter().map(|(a, b)| b - a).sum();
-    let (filter, audio) = export_filter(item, export);
+    let total = export.length();
+    let (graph, audio) = export_filter(item, export);
+    fs::create_dir_all(work)?;
+    let images = write_images(export, work)?;
+    let filter = work.join("filter.txt");
+    fs::write(&filter, graph)?;
     let audio_rate = 192_000.0 * audio.len() as f64;
     let limit = (export.max_size > 0.0).then_some(export.max_size * 1e6);
     let mut bitrate = limit.map(|bytes| (bytes * 8.0 * 0.94 / total - audio_rate).max(80_000.0));
@@ -333,7 +500,7 @@ pub fn export(item: &Item, export: &Export, out: &Path, job: &Job, mut progress:
     let mut error = anyhow!("no encoder is available");
     for encoder in export_encoders() {
         for attempt in 0..4 {
-            let mut command = export_command(item, export, &filter, &audio, &names);
+            let mut command = export_command(item, export, &images, &filter, &audio, &names);
             command.args(video_args(encoder, bitrate.map(|b| b as u64)));
             command.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(out);
             if let Err(e) = run_job(&mut command, job, |seconds| progress((seconds / total).clamp(0.0, 1.0))) {
@@ -359,13 +526,16 @@ pub fn export(item: &Item, export: &Export, out: &Path, job: &Job, mut progress:
     Err(error)
 }
 
-fn export_command(item: &Item, export: &Export, filter: &str, audio: &[String], names: &[String]) -> Command {
+fn export_command(item: &Item, export: &Export, images: &[PathBuf], filter: &Path, audio: &[String], names: &[String]) -> Command {
     let mut command = ffmpeg();
     command.args(["-v", "error", "-progress", "pipe:1", "-nostats"]);
     for (start, end) in &export.segments {
         command.args(["-ss", &format!("{start:.4}"), "-t", &format!("{:.4}", end - start)]).arg("-i").arg(&item.path);
     }
-    command.args(["-filter_complex", filter, "-map", "[v]"]);
+    for image in images {
+        command.arg("-i").arg(image);
+    }
+    command.arg("-/filter_complex").arg(filter).args(["-map", "[v]"]);
     for (i, (label, name)) in audio.iter().zip(names).enumerate() {
         command.args(["-map", label, &format!("-metadata:s:a:{i}"), &format!("handler_name={name}")]);
     }
@@ -404,6 +574,18 @@ fn run_job(command: &mut Command, job: &Job, mut progress: impl FnMut(f64)) -> R
     Ok(())
 }
 
+pub fn import_image(from: &Path, cache: &Path) -> Result<PathBuf> {
+    let kind = from.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    if !["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&kind.as_str()) {
+        bail!("that is not a picture");
+    }
+    let dir = cache.join("images");
+    fs::create_dir_all(&dir)?;
+    let to = dir.join(format!("{}.{kind}", new_id()));
+    fs::copy(from, &to).context("the picture could not be copied")?;
+    Ok(to)
+}
+
 pub fn thumb(cache: &Path) -> PathBuf {
     cache.join("thumb.jpg")
 }
@@ -433,7 +615,7 @@ mod tests {
         let mut asked = request(Some(Crop { x: 0.25, y: 0.0, w: 0.31640625, h: 1.0 }), 720, true);
         asked.max_size = 2.0;
         let mut last = 0.0;
-        let names = export(&item, &asked, &dir.join("out.mp4"), &Job::default(), |p| last = p).unwrap();
+        let names = export(&item, &asked, &dir.join("out.mp4"), &dir.join("work"), &Job::default(), |p| last = p).unwrap();
         let out = probe(&dir.join("out.mp4")).unwrap();
         assert_eq!((out.height, out.tracks.clone(), names), (720, item.tracks.clone(), item.tracks.clone()));
         assert!((out.duration - 3.0).abs() < 0.1, "{}", out.duration);
@@ -474,7 +656,7 @@ mod tests {
     }
 
     fn request(crop: Option<Crop>, height: u32, separate: bool) -> Export {
-        Export { id: "a".into(), title: "a".into(), segments: vec![(0.0, 2.0), (4.0, 5.0)], crop, volumes: vec![0.5, 1.0], height, separate, max_size: 0.0 }
+        Export { id: "a".into(), title: "a".into(), segments: vec![(0.0, 2.0), (4.0, 5.0)], crop, volumes: vec![0.5, 1.0], transitions: vec![], overlays: vec![], height, separate, max_size: 0.0 }
     }
 
     #[test]
@@ -493,6 +675,85 @@ mod tests {
         assert!(graph.contains("[1:a:2]") && !graph.contains("a:0]") && graph.contains("concat=n=2:v=1:a=2"));
         assert_eq!(export_filter(&item(&["mic"]), &request(None, 0, true)).1, ["[mix]"]);
         assert!(export_filter(&item(&[]), &request(None, 0, true)).1.is_empty());
+    }
+
+    #[test]
+    fn transitions_are_named_like_the_ffmpeg_ones() {
+        let known = String::from_utf8(ffmpeg().args(["-h", "filter=xfade"]).output().unwrap().stdout).unwrap();
+        for name in [
+            "fade", "fadeblack", "fadewhite", "slideleft", "slideright", "slideup", "slidedown", "wipeleft", "wiperight", "wipeup", "wipedown",
+            "smoothleft", "smoothright", "smoothup", "smoothdown", "coverleft", "coverright", "coverup", "coverdown", "revealleft", "revealright",
+            "revealup", "revealdown", "zoomin", "circleopen", "circleclose", "vertopen", "vertclose", "horzopen", "horzclose", "radial",
+        ] {
+            let kind: TransitionKind = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(format!("{kind:?}").to_lowercase(), name);
+            assert!(known.lines().any(|l| l.split_whitespace().next() == Some(name)), "{name}");
+        }
+    }
+
+    fn color_at(path: &Path, at: f64, x: u32, y: u32) -> [u8; 3] {
+        let mut command = ffmpeg();
+        command.args(["-v", "error", "-ss", &format!("{at}")]).arg("-i").arg(path);
+        command.args(["-vf", &format!("scale=in_color_matrix=bt709,format=rgb24,crop=1:1:{x}:{y}"), "-frames:v", "1", "-f", "rawvideo", "-"]);
+        let pixel = command.output().unwrap().stdout;
+        [pixel[0], pixel[1], pixel[2]]
+    }
+
+    fn near(color: [u8; 3], expected: [u8; 3]) -> bool {
+        color.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 26)
+    }
+
+    #[test]
+    fn exports_transitions_and_overlays() {
+        let dir = std::env::temp_dir().join(format!("sawthat-effects-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut item = item(&["all", "game", "mic"]);
+        (item.path, item.width, item.height, item.fps, item.duration) = (dir.join("in.mp4"), 640, 360, 30, 6.0);
+        let mut command = ffmpeg();
+        command.args(["-v", "error"]);
+        for color in ["red", "lime", "blue"] {
+            command.args(["-f", "lavfi", "-i", &format!("color={color}:s=640x360:r=30:d=2")]);
+        }
+        command.args(["-f", "lavfi", "-i", "sine=d=6:r=48000", "-filter_complex", "[0][1][2]concat=n=3,scale=out_color_matrix=bt709,format=yuv420p[v]", "-map", "[v]"]);
+        run(command.args(["-map", "3:a", "-map", "3:a", "-map", "3:a", "-colorspace", "bt709"]).arg(&item.path)).unwrap();
+        let picture = dir.join("white.png");
+        run(ffmpeg().args(["-v", "error", "-f", "lavfi", "-i", "color=white:s=100x100", "-frames:v", "1"]).arg(&picture)).unwrap();
+
+        let mut asked = request(None, 0, true);
+        asked.segments = vec![(0.0, 1.5), (2.0, 3.0), (3.0, 4.0), (4.5, 6.0)];
+        let fade = |kind, duration| Some(Transition { kind, duration });
+        asked.transitions = vec![fade(TransitionKind::FadeBlack, 0.4), fade(TransitionKind::SlideLeft, 0.4), None, fade(TransitionKind::Fade, 9.0), fade(TransitionKind::FadeWhite, 0.4)];
+        let overlay = Overlay { start: 1.0, end: 2.6, fade: 0.0, x: 20, y: 20, w: 100, h: 100, blur: 0.0, image: Some(BASE64_STANDARD.encode(fs::read(&picture).unwrap())) };
+        let blur = Overlay { start: 0.0, end: 6.0, x: 400, y: 200, blur: 12.0, image: None, ..overlay.clone() };
+        asked.overlays = vec![overlay.clone(), blur, Overlay { x: 200, start: 2.2, end: 5.8, fade: 0.4, ..overlay }];
+        assert!((asked.length() - 4.1).abs() < 1e-6);
+
+        let out = dir.join("out.mp4");
+        export(&item, &asked, &out, &dir.join("work"), &Job::default(), |_| {}).unwrap();
+        let info = probe(&out).unwrap();
+        assert_eq!((info.width, info.height, info.tracks.len()), (640, 360, 3));
+        assert!((info.duration - 4.1).abs() < 0.08, "{}", info.duration);
+        let (red, green, blue, white) = ([255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]);
+        for (at, x, y, expected) in [
+            (0.0, 600, 300, [0, 0, 0]),
+            (0.7, 60, 60, red),
+            (1.05, 60, 60, white),
+            (1.3, 100, 300, red),
+            (1.3, 600, 300, green),
+            (1.6, 60, 60, white),
+            (1.8, 60, 60, green),
+            (1.5, 240, 60, [127, 255, 127]),
+            (2.3, 240, 60, white),
+            (2.3, 450, 250, green),
+            (2.85, 600, 300, [0, 127, 127]),
+            (3.3, 600, 300, blue),
+            (3.3, 240, 60, white),
+            (4.0, 600, 300, [191, 191, 255]),
+        ] {
+            let color = color_at(&out, at, x, y);
+            assert!(near(color, expected), "{color:?} at {at}s {x},{y}, expected {expected:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

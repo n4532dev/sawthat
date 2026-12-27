@@ -136,10 +136,68 @@ export interface Crop {
   h: number
 }
 
+type Direction = 'left' | 'right' | 'up' | 'down'
+export type TransitionKind =
+  | 'fade'
+  | 'fadeblack'
+  | 'fadewhite'
+  | `${'slide' | 'wipe' | 'smooth' | 'cover' | 'reveal'}${Direction}`
+  | 'zoomin'
+  | 'circleopen'
+  | 'circleclose'
+  | 'vertopen'
+  | 'vertclose'
+  | 'horzopen'
+  | 'horzclose'
+  | 'radial'
+
+export interface Transition {
+  kind: TransitionKind
+  duration: number
+}
+
+export type OverlayKind = 'text' | 'image' | 'box' | 'circle' | 'arrow' | 'blur'
+export type TextStyle = 'plain' | 'shadow' | 'outline' | 'label'
+
+export interface Overlay {
+  kind: OverlayKind
+  start: number
+  end: number
+  x: number
+  y: number
+  w: number
+  h: number
+  angle: number
+  opacity: number
+  fade: number
+  color: string
+  text: string
+  font: Font
+  style: TextStyle
+  filled: boolean
+  thickness: number
+  strength: number
+  path: string
+}
+
 export interface Edit {
   segments: [number, number][]
   crop: Crop | null
   volumes: number[]
+  transitions: (Transition | null)[]
+  overlays: Overlay[]
+}
+
+export interface RenderedOverlay {
+  start: number
+  end: number
+  fade: number
+  x: number
+  y: number
+  w: number
+  h: number
+  blur: number
+  image: string | null
 }
 
 export interface EditorTrack {
@@ -152,6 +210,14 @@ export interface InstalledGame {
   key: string
   name: string
   launcher: string
+}
+
+export interface Font {
+  name: string
+  family: string
+  weight: number
+  stretch: number
+  italic: boolean
 }
 
 export interface Named {
@@ -179,7 +245,8 @@ export interface NewVersion {
   postponed: boolean
 }
 
-export interface ExportRequest extends Edit {
+export interface ExportRequest extends Omit<Edit, 'overlays'> {
+  overlays: RenderedOverlay[]
   id: string
   title: string
   height: number
@@ -208,6 +275,7 @@ export const api = {
   updateItem: (id: string, change: { title?: string; favorite?: boolean; edit?: Edit | false }) => invoke('update_item', { id, change }),
   deleteItems: (ids: string[]) => invoke('delete_items', { ids }),
   openEditor: (id: string) => invoke<EditorTrack[]>('open_editor', { id }),
+  importImage: (id: string, path: string) => invoke<string>('import_image', { id, path }),
   exportVideo: (request: ExportRequest) => invoke<string>('export_video', { export: request }),
   cancelExport: (job: string) => invoke('cancel_export', { job }),
   reveal: (id: string) => invoke('reveal_item', { id }),
@@ -216,6 +284,7 @@ export const api = {
   openLink: (link: Link) => invoke('open_link', { link }),
   devices: () => invoke<Devices>('list_devices'),
   displays: () => invoke<Display[]>('list_displays'),
+  fonts: () => invoke<Font[]>('list_fonts'),
   games: () => invoke<InstalledGame[]>('list_games'),
   openApps: () => invoke<Named[]>('list_open_apps'),
   shortcuts: () => invoke<Shortcuts>('get_shortcuts'),
