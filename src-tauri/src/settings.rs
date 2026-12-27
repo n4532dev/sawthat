@@ -135,11 +135,12 @@ pub struct GameRule {
     pub clip: bool,
     pub keep: Option<Keep>,
     pub added: bool,
+    pub blacklisted: bool,
 }
 
 impl Default for GameRule {
     fn default() -> Self {
-        Self { name: String::new(), record: true, clip: true, keep: None, added: false }
+        Self { name: String::new(), record: true, clip: true, keep: None, added: false, blacklisted: false }
     }
 }
 

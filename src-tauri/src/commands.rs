@@ -20,9 +20,10 @@ use crate::engine::audio::{Mixer, SourceSpec, TrackSpec, RATE};
 use crate::engine::clock::{self, SECOND};
 use crate::engine::sink::{peaks_path, stem_path};
 use crate::fonts::{self, Font};
+use crate::games;
 use crate::hotkeys::{self, Action};
 use crate::installed::{self, Installed};
-use crate::library::{self, Item, Kind};
+use crate::library::{self, Item};
 use crate::media::{self, Export, ExportState, Job};
 use crate::settings::{Audio, General, Settings};
 use crate::shortcuts::{self, Place, Shortcuts};
@@ -191,7 +192,7 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
     app.exports.lock().insert(id.clone(), job.clone());
     let folder = shared.settings.lock().general.folder.clone();
     let title = if export.title.trim().is_empty() { source.title.clone() } else { export.title.trim().to_string() };
-    let path = library::new_path(&folder, Kind::Clip, &source.game, &title);
+    let path = library::export_path(&folder, source.kind, &source.game, &title);
     shared.writing.lock().push(path.clone());
 
     let job_id = id.clone();
@@ -210,7 +211,7 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
             }
             shared.library.add(Item {
                 id: id.clone(),
-                kind: Kind::Clip,
+                kind: source.kind,
                 size: fs::metadata(&path)?.len(),
                 path: path.clone(),
                 title,
@@ -352,7 +353,8 @@ pub fn list_games() -> Vec<Installed> {
 }
 
 #[tauri::command(async)]
-pub fn list_open_apps() -> Vec<Endpoint> {
+pub fn list_open_apps(app: State<App>) -> Vec<Endpoint> {
+    let rules = app.shared.settings.lock().games.clone();
     let mut apps: Vec<Endpoint> = Vec::new();
     for window in devices::open_windows() {
         if window.title.is_empty() || window.size.0 < 300 || window.size.1 < 200 {
@@ -360,8 +362,9 @@ pub fn list_open_apps() -> Vec<Endpoint> {
         }
         let Some(path) = devices::process_path(window.pid) else { continue };
         let exe = devices::exe_name(&path);
-        let system = Path::new(&path.to_lowercase()).starts_with("c:\\windows");
-        if system || exe == "sawthat.exe" || apps.iter().any(|a| a.id == exe) {
+        let path = path.to_lowercase();
+        let system = Path::new(&path).starts_with("c:\\windows");
+        if system || exe == "sawthat.exe" || apps.iter().any(|a| a.id == exe) || games::is_blacklisted(&rules, &path, &exe) {
             continue;
         }
         apps.push(Endpoint { name: window.title, id: exe });

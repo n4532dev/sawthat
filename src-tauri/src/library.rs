@@ -67,7 +67,18 @@ pub fn safe_name(name: &str) -> String {
 }
 
 pub fn new_path(folder: &Path, kind: Kind, game: &str, name: &str) -> PathBuf {
-    let dir = folder.join(kind.folder()).join(safe_name(game));
+    free_path(&game_folder(folder, kind, game), name)
+}
+
+pub fn export_path(folder: &Path, kind: Kind, game: &str, name: &str) -> PathBuf {
+    free_path(&game_folder(folder, kind, game).join("exported"), name)
+}
+
+fn game_folder(folder: &Path, kind: Kind, game: &str) -> PathBuf {
+    folder.join(kind.folder()).join(safe_name(game))
+}
+
+fn free_path(dir: &Path, name: &str) -> PathBuf {
     let name = safe_name(name);
     let mut path = dir.join(format!("{name}.mp4"));
     let mut n = 2;
@@ -224,5 +235,12 @@ mod tests {
         assert_eq!(safe_name("honkai: star rail"), "honkai star rail");
         assert_eq!(safe_name("..\\..\\evil?"), "evil");
         assert_eq!(safe_name("  . "), "untitled");
+    }
+
+    #[test]
+    fn exports_go_next_to_the_videos_of_their_game() {
+        let folder = Path::new("v:\\sawthat");
+        assert_eq!(export_path(folder, Kind::Recording, "rust", "raid"), folder.join("recordings\\rust\\exported\\raid.mp4"));
+        assert_eq!(export_path(folder, Kind::Clip, "rust", "raid"), folder.join("clips\\rust\\exported\\raid.mp4"));
     }
 }

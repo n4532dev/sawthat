@@ -62,6 +62,7 @@ export interface GameRule {
   clip: boolean
   keep: Keep | null
   added: boolean
+  blacklisted: boolean
 }
 
 export interface Settings {

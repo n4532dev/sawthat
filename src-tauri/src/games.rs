@@ -86,6 +86,8 @@ impl Detector {
         let windows = devices::open_windows();
         self.programs.retain(|pid, _| windows.iter().any(|w| w.pid == *pid));
         self.look_again();
+        let programs = &self.programs;
+        self.current.take_if(|g| programs.get(&g.pid).is_some_and(|p| is_blacklisted(rules, &p.path, &p.exe)));
         let mut found: Vec<Game> = windows.iter().filter_map(|w| self.identify(w, rules)).collect();
         found.sort_by_key(|g| -(g.size.0 as i64 * g.size.1 as i64));
 
@@ -132,6 +134,9 @@ impl Detector {
             self.programs.insert(window.pid, Program { path, exe, seen: Instant::now(), game, settled: false });
         }
         let program = &self.programs[&window.pid];
+        if is_blacklisted(rules, &program.path, &program.exe) {
+            return None;
+        }
         let exe = program.exe.clone();
         let (key, name) = if rules.get(&exe).is_some_and(|r| r.added) {
             (exe.clone(), exe.trim_end_matches(".exe").to_string())
@@ -153,6 +158,16 @@ pub fn known_name(exe: &str) -> Option<&'static str> {
     KNOWN.iter().find(|(known, _)| *known == exe).map(|(_, name)| *name)
 }
 
+pub fn is_blacklisted(rules: &BTreeMap<String, GameRule>, path: &str, exe: &str) -> bool {
+    let launcher = cfx_name(exe).map(|name| format!("{name}.exe"));
+    let exe = launcher.as_deref().unwrap_or(exe);
+    rules.iter().any(|(key, rule)| rule.blacklisted && installed::owns(key, path, exe))
+}
+
+fn cfx_name(exe: &str) -> Option<&'static str> {
+    ["fivem", "redm"].into_iter().find(|name| exe.starts_with(name) && exe.contains("gtaprocess"))
+}
+
 fn is_minecraft(title: &str) -> bool {
     let title = title.to_lowercase();
     title.starts_with("minecraft") || title.contains("lunar client") || title.contains("badlion")
@@ -162,10 +177,8 @@ fn classify(path: &str, exe: &str, installed: &[Installed]) -> Option<(String, S
     if is_ignored(exe) || path.starts_with("c:\\windows\\") {
         return None;
     }
-    for name in ["fivem", "redm"] {
-        if exe.starts_with(name) && exe.contains("gtaprocess") {
-            return Some((format!("{name}.exe"), name.into()));
-        }
+    if let Some(name) = cfx_name(exe) {
+        return Some((format!("{name}.exe"), name.into()));
     }
     if let Some(game) = installed.iter().find(|g| g.owns(path, exe)) {
         return Some((game.key.clone(), game.name.clone()));
@@ -192,5 +205,22 @@ mod tests {
         assert_eq!(name("c:\\apps\\editor.exe"), None);
         assert!(is_minecraft("Minecraft 1.21"));
         assert!(!is_minecraft("some ide"));
+    }
+
+    #[test]
+    fn blacklisted_games_stay_out_until_restored() {
+        let rule = |blacklisted| GameRule { blacklisted, ..GameRule::default() };
+        let mut rules = BTreeMap::from([
+            ("e:\\steamapps\\common\\rust".to_string(), rule(true)),
+            ("fivem.exe".to_string(), rule(true)),
+            ("overwatch.exe".to_string(), rule(false)),
+        ]);
+        let blocked = |rules: &_, path: &str| is_blacklisted(rules, path, &devices::exe_name(path));
+        assert!(blocked(&rules, "e:\\steamapps\\common\\rust\\rustclient.exe"));
+        assert!(!blocked(&rules, "e:\\steamapps\\common\\rust staging\\rustclient.exe"));
+        assert!(blocked(&rules, "c:\\x\\fivem.app\\fivem_b3095_gtaprocess.exe"));
+        assert!(!blocked(&rules, "d:\\x\\overwatch.exe"));
+        rules.get_mut("fivem.exe").unwrap().blacklisted = false;
+        assert!(!blocked(&rules, "c:\\x\\fivem.app\\fivem_b3095_gtaprocess.exe"));
     }
 }

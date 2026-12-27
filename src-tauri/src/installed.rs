@@ -17,8 +17,12 @@ pub struct Installed {
 
 impl Installed {
     pub fn owns(&self, path: &str, exe: &str) -> bool {
-        self.key == exe || path.strip_prefix(self.key.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+        owns(&self.key, path, exe)
     }
+}
+
+pub fn owns(key: &str, path: &str, exe: &str) -> bool {
+    key == exe || path.strip_prefix(key).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 pub fn scan() -> Vec<Installed> {

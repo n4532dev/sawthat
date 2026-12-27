@@ -10,7 +10,7 @@ free game recorder for windows. press a key and the last moments of your game ar
 
 - **clips:** keeps the last 10 seconds to 20 minutes ready, in memory or on disk, and saves them with a hotkey
 - **recordings:** starts by itself when a game opens, or only when you say so
-- **finds your games:** steam, epic, riot, gog, battle.net and xbox, and you can add anything it misses
+- **finds your games:** steam, epic, riot, gog, battle.net and xbox, and you can add anything it misses or blacklist what it should never use
 - **only the game:** captures the game window and leaves everything else out, or takes the full screen
 - **separate audio tracks:** game, chat and mic each get their own, and you can add other apps and devices
 - **audio filters:** noise removal, noise gate, compressor, auto gain and more for every source, plus echo removal for your mic
@@ -46,6 +46,7 @@ sawthat looks for a new version on github when its window opens and every few ho
 ## where things are
 
 - videos: `Videos\sawthat`, can be changed in settings
+- exports: an `exported` folder next to the videos of the same game, such as `recordings\rust\exported`
 - settings, library and previews: `%LOCALAPPDATA%\app.sawthat.desktop`
 
 each video holds the full mix as its first audio track, followed by each separate track when those are on. filters are applied while recording, so the original sound is not kept.

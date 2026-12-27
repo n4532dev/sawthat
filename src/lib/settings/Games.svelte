@@ -1,19 +1,22 @@
 <script lang="ts">
   import { api, type GameRule, type InstalledGame, type Keep, type Named } from '../api'
-  import { app, saveSettings } from '../state.svelte'
+  import { app, notify, saveSettings } from '../state.svelte'
   import Icon from '../ui/Icon.svelte'
   import Select from '../ui/Select.svelte'
   import Toggle from '../ui/Toggle.svelte'
   import { tooltip } from '../ui/tooltip'
   import { keeps } from './options'
+  import Row from './Row.svelte'
 
   const settings = $derived(app.settings!)
   let installed = $state<InstalledGame[]>([])
   let open = $state<Named[]>([])
   let search = $state('')
 
-  const fresh: GameRule = { name: '', record: true, clip: true, keep: null, added: false }
+  const fresh: GameRule = { name: '', record: true, clip: true, keep: null, added: false, blacklisted: false }
   const isFolder = (key: string) => key.includes('\\')
+
+  const matches = (...texts: string[]) => texts.join(' ').toLowerCase().includes(search.trim().toLowerCase())
 
   const games = $derived.by(() => {
     const names = new Set(installed.map((g) => g.name))
@@ -22,9 +25,16 @@
       .map(([key, rule]) => ({ key, name: rule.name, launcher: '' }))
     return [...installed, ...others]
       .map((g) => ({ ...g, rule: settings.games[g.key] ?? fresh }))
+      .filter((g) => !g.rule.blacklisted)
       .sort((a, b) => a.name.localeCompare(b.name))
   })
-  const shown = $derived(games.filter((g) => `${g.rule.name} ${g.name} ${g.key}`.toLowerCase().includes(search.trim().toLowerCase())))
+  const shown = $derived(games.filter((g) => matches(g.rule.name, g.name, g.key)))
+  const blacklist = $derived(
+    Object.entries(settings.games)
+      .filter(([key, rule]) => rule.blacklisted && matches(rule.name, key))
+      .map(([key, rule]) => ({ key, name: rule.name }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  )
   const candidates = $derived(open.filter((a) => !games.some((g) => g.key === a.id)).map((a) => ({ value: a.id as string | null, label: a.name, hint: a.id })))
   const keepOptions = [{ value: null as Keep | null, label: 'default' }, ...keeps]
 
@@ -40,10 +50,22 @@
   function add(exe: string | null) {
     if (exe) change(exe, { name: exe.replace(/\.exe$/, ''), added: true })
   }
+
+  const restore = (key: string) => change(key, { blacklisted: false })
+
+  function remove(key: string, name: string) {
+    if (settings.games[key]?.added) {
+      delete settings.games[key]
+      saveSettings()
+      return
+    }
+    change(key, { name, blacklisted: true })
+    notify(`${name} is blacklisted`, { label: 'undo', run: () => restore(key) })
+  }
 </script>
 
 <h1>games</h1>
-<p>installed games are found on their own, others the first time they are opened. add anything that is missed.</p>
+<p>installed games are found on their own, others the first time they are opened. add anything that is missed, and remove what should never be used.</p>
 
 <div class="tools">
   <input class="search field" bind:value={search} placeholder="search {games.length} games" aria-label="search games" spellcheck="false" />
@@ -70,21 +92,22 @@
         <Toggle label="record {name}" bind:checked={() => rule.record, (record) => change(key, { record })} />
         <Toggle label="clip {name}" bind:checked={() => rule.clip, (clip) => change(key, { clip })} />
         <Select plain label="keep for {name}" bind:value={() => rule.keep, (keep) => change(key, { keep })} options={keepOptions} />
-        {#if rule.added}
-          <button
-            class="icon-button"
-            {@attach tooltip('remove')}
-            onclick={() => {
-              delete settings.games[key]
-              saveSettings()
-            }}><Icon name="close" size={14} /></button
-          >
-        {/if}
+        <button class="icon-button" {@attach tooltip(rule.added ? 'remove' : 'remove and blacklist')} onclick={() => remove(key, rule.name || name)}><Icon name="close" size={14} /></button>
       </div>
     {/each}
   </div>
-{:else if games.length}
+{:else if games.length && !blacklist.length}
   <p>nothing matches "{search}"</p>
+{/if}
+
+{#if blacklist.length}
+  <h2>blacklisted</h2>
+  <p class="about">never recorded, clipped or found again until you restore them</p>
+  <div class="panel">
+    {#each blacklist as { key, name } (key)}
+      <Row label={name} hint={key}><button class="button" aria-label="restore {name}" onclick={() => restore(key)}>restore</button></Row>
+    {/each}
+  </div>
 {/if}
 
 <style>
@@ -100,6 +123,10 @@
 
   .search {
     flex: 1;
+  }
+
+  .about {
+    margin-bottom: 10px;
   }
 
   .table > div {
