@@ -92,7 +92,7 @@ sawthat comes with ffmpeg `N-126168-gb16b5f2a01-20260815`, which is under the gp
 
 ## links
 
-[noahdev.top](https://noahdev.top) - [discord](https://discord.gg/XHU23pb7AH) - [github](https://github.com/n4532dev)
+[noahdev.top](https://noahdev.top) - [github](https://github.com/n4532dev)
 
 ## license
 
