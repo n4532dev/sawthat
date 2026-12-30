@@ -4,6 +4,7 @@
   import Library from './lib/library/Library.svelte'
   import Settings from './lib/settings/Settings.svelte'
   import { app, dismiss, start } from './lib/state.svelte'
+  import StillLiveDialog from './lib/StillLiveDialog.svelte'
   import Titlebar from './lib/Titlebar.svelte'
   import UpdateDialog from './lib/UpdateDialog.svelte'
   import Icon, { logo } from './lib/ui/Icon.svelte'
@@ -28,6 +29,7 @@
 </div>
 
 {#if app.askUpdate}<UpdateDialog />{/if}
+{#if app.askClose && app.status?.streaming}<StillLiveDialog />{/if}
 
 <div class="notices" aria-live="polite">
   {#each app.notices as notice (notice.id)}

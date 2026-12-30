@@ -17,6 +17,7 @@ pub enum Action {
     ToggleClipping,
     SaveClip,
     StartStopStream,
+    ToggleChatOverlay,
 }
 
 struct Binding {

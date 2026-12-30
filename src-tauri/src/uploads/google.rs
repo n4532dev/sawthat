@@ -4,8 +4,8 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::oauth::Session;
 use super::transfer::{check, refused, Chunks, Step, Temporary, Upload, Uploaded, CHUNK_TIME};
+use crate::oauth::Session;
 
 const FILES: &str = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";

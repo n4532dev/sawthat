@@ -6,9 +6,13 @@ use std::time::Duration;
 use super::audio::{SourceKind, SourceSpec, TrackSpec};
 use super::filters::Filters;
 use super::live::{Destination, Phase};
+use super::scene::Scene;
 use super::session::{AudioSpec, Output, Session, VideoSpec};
 use super::video::{target_size, Target};
+use crate::chat::tests::message;
+use crate::chat::Chat;
 use crate::devices;
+use crate::settings::{Element, ElementKind, Shape};
 
 struct Stderr;
 
@@ -189,4 +193,55 @@ fn a_stream_outlives_its_game() {
     assert_eq!(place.health().phase, Phase::Live);
     session.stop().unwrap();
     listener.0.wait().unwrap();
+}
+
+#[test]
+#[ignore]
+fn elements_are_drawn_on_wide_and_tall_streams() {
+    let dir = out_dir();
+    let client = crate::uploads::transfer::client();
+    let chat = Chat::new(None);
+    let camera = super::camera::list().unwrap().into_iter().next().map(|c| c.id).unwrap_or_default();
+    let element = |kind, x, y, w, h, shape| Element {
+        id: "a".into(),
+        kind,
+        x,
+        y,
+        w,
+        h,
+        hidden: false,
+        opacity: 0.9,
+        picture: concat!(env!("CARGO_MANIFEST_DIR"), "/icons/icon.png").into(),
+        camera: camera.clone(),
+        mirror: kind == ElementKind::Webcam,
+        shape,
+        text_size: 0.03,
+        design: Default::default(),
+    };
+    let wide = [element(ElementKind::Webcam, 0.02, 0.6, 0.2, 0.36, Shape::Round), element(ElementKind::Image, 0.85, 0.05, 0.1125, 0.2, Shape::Square), element(ElementKind::Chat, 0.7, 0.3, 0.28, 0.65, Shape::Square)];
+    let tall = [element(ElementKind::Webcam, 0.1, 0.05, 0.8, 0.25, Shape::Rounded), element(ElementKind::Chat, 0.05, 0.6, 0.9, 0.35, Shape::Square)];
+
+    let sessions: Vec<_> = [("wide", 1920, 1080), ("tall", 1080, 1920)]
+        .into_iter()
+        .map(|(name, w, h)| {
+            let spec = VideoSpec { fill: h > w, ..video(Target::Display(String::new()), w, h) };
+            let sound = AudioSpec { tracks: vec![], separate: false, game_pid: None, only_game: false };
+            Session::start(spec, sound, Output::File { path: dir.join(format!("elements-{name}.mp4")), cache: dir.join(name) }).unwrap()
+        })
+        .collect();
+    let mut scene = Scene::default();
+    let layers = scene.arrange(&[(&wide, (1920, 1080)), (&tall, (1080, 1920))], &chat, &client);
+    assert_eq!(layers.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2]);
+    sessions.iter().zip(layers).for_each(|(session, layers)| session.decorate(layers));
+    for i in 0..60 {
+        let mut said = message(&i.to_string(), &format!("message number {i} \u{1f3ae} with enough words to go over the edge "));
+        said.parts.push(crate::chat::Part { text: "KEKW".into(), image: Some("https://files.kick.com/emotes/37226/fullsize".into()) });
+        chat.add(vec![said]);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for session in sessions {
+        println!("dropped {}", session.dropped());
+        assert_eq!(session.dropped(), 0);
+        session.stop().unwrap();
+    }
 }

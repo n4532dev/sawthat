@@ -19,7 +19,7 @@ use crate::settings::Keep;
 
 pub const STRIP_FRAMES: usize = 24;
 
-fn ffmpeg() -> Command {
+pub fn ffmpeg() -> Command {
     let exe = std::env::current_exe().unwrap_or_default();
     let mut dir = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     if dir.ends_with("deps") {

@@ -1,10 +1,9 @@
 mod dropbox;
 mod google;
-mod oauth;
 mod s3;
 #[cfg(test)]
-mod tests;
-mod transfer;
+pub mod tests;
+pub mod transfer;
 mod webdav;
 
 use std::fs;
@@ -23,6 +22,7 @@ use tauri::Emitter;
 
 use crate::controller::Shared;
 use crate::library::{self, Item, Kind};
+use crate::oauth::{self, Login};
 use crate::settings::write_atomic;
 use crate::vault::Vault;
 use transfer::{is_temporary, Progress, Upload, Uploaded};
@@ -59,8 +59,12 @@ impl Service {
         }
     }
 
-    fn signs_in(self) -> bool {
-        matches!(self, Service::Google | Service::Dropbox)
+    fn login(self) -> Option<Login> {
+        match self {
+            Service::Google => Some(Login::Drive),
+            Service::Dropbox => Some(Login::Dropbox),
+            Service::Webdav | Service::S3 => None,
+        }
     }
 }
 
@@ -169,7 +173,7 @@ impl Uploads {
                     (Service::S3, Some(saved)) => serde_json::from_str::<s3::Account>(saved).map(|a| a.label()).unwrap_or_default(),
                     _ => String::new(),
                 };
-                Account { service, connected: saved.is_some(), available: !service.signs_in() || oauth::is_available(service), detail }
+                Account { service, connected: saved.is_some(), available: service.login().is_none_or(|login| login.client_id().is_ok()), detail }
             })
             .collect()
     }
@@ -186,11 +190,11 @@ impl Uploads {
                 account.test(self.client())?;
                 vault.set(service.vault_name(), &serde_json::to_string(&account)?)
             }
-            _ => {
+            Service::Google | Service::Dropbox => {
                 self.cancel_connect();
                 let cancel = Arc::new(AtomicBool::new(false));
                 *self.connecting.lock() = Some(cancel.clone());
-                oauth::sign_in(service, vault, self.client(), &cancel)
+                oauth::sign_in(service.login().unwrap(), vault, self.client(), &cancel)
             }
         }
     }
@@ -261,6 +265,12 @@ impl Uploads {
     pub fn disconnect(&self, shared: &Shared, service: Service) -> Result<()> {
         let doomed: Vec<_> = self.jobs.lock().iter().filter(|j| j.service == service).map(|j| j.id.clone()).collect();
         doomed.iter().for_each(|id| self.cancel(shared, id));
+        // google would sign out youtube too, so its access stays until youtube is gone as well
+        if service == Service::Google && !shared.vault.has(Login::Youtube.vault_name()) {
+            if let Err(e) = oauth::revoke(oauth::GOOGLE_REVOKE, Login::Drive, &shared.vault, self.client()) {
+                log::warn!("google did not remove the access: {e:#}");
+            }
+        }
         shared.vault.remove(service.vault_name())
     }
 
@@ -363,8 +373,8 @@ impl Uploads {
 fn send(service: Service, file: &Upload, vault: &Vault, client: &Client) -> Result<Uploaded> {
     let saved = || vault.get(service.vault_name()).ok_or_else(|| anyhow!("{} is not connected", service.label()));
     match service {
-        Service::Google => google::upload(oauth::Session::new(service, vault, client), file),
-        Service::Dropbox => dropbox::upload(oauth::Session::new(service, vault, client), file),
+        Service::Google => google::upload(oauth::Session::new(Login::Drive, vault, client), file),
+        Service::Dropbox => dropbox::upload(oauth::Session::new(Login::Dropbox, vault, client), file),
         Service::Webdav => webdav::upload(&serde_json::from_str(&saved()?)?, client, file),
         Service::S3 => s3::upload(&serde_json::from_str(&saved()?)?, client, file),
     }

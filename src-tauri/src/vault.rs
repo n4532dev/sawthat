@@ -19,6 +19,10 @@ pub fn stream_key(channel: &str) -> String {
     format!("stream:{channel}")
 }
 
+pub fn chat_address(channel: &str) -> String {
+    format!("chat:{channel}")
+}
+
 impl Vault {
     pub fn open(file: PathBuf) -> Self {
         let secrets = match fs::read(&file) {

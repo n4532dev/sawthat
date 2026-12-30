@@ -11,6 +11,7 @@ use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use super::audio::{Mixer, SourceKind, TrackSpec, RATE};
 use super::av::{AudioEncoder, VideoEncoder, AUDIO_FRAME};
 use super::clock::{self, SECOND};
+use super::layers::Layer;
 use super::live::{self, Destination};
 use super::sink::{self, Layout, Msg, SaveRequest, Saved};
 use super::video::{self, FrameMsg, Gpu, Stream, StreamHandle, Target};
@@ -209,6 +210,12 @@ impl Session {
             stream.retarget(target);
         }
         let _ = self.game.send(game_pid);
+    }
+
+    pub fn decorate(&self, layers: Vec<Layer>) {
+        if let Some(stream) = &self.stream {
+            stream.decorate(layers);
+        }
     }
 
     pub fn seconds(&self) -> f64 {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::chat::tidy_name;
 use crate::engine::audio::{SourceKind, SourceSpec, TrackSpec};
 use crate::sounds::Sound;
 use crate::uploads::Service;
@@ -142,6 +143,54 @@ pub enum Platform {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Privacy {
+    #[default]
+    Public,
+    Unlisted,
+    Private,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Category {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Info {
+    pub title: String,
+    pub follow_game: bool,
+    pub category: Option<Category>,
+    pub tags: Vec<String>,
+    pub privacy: Privacy,
+    pub for_kids: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Picture {
+    pub tall: bool,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+impl Picture {
+    fn tidy(&mut self) {
+        self.height = if self.height == 0 { 1080 } else { self.height.clamp(360, 1440) };
+        self.fps = self.fps.clamp(15, 60);
+        self.bitrate = self.bitrate.clamp(2, 50);
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        let long = (self.height * 16 / 9 + 1) & !1;
+        if self.tall { (self.height, long) } else { (long, self.height) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Channel {
@@ -150,27 +199,139 @@ pub struct Channel {
     pub name: String,
     pub server: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub login: bool,
+    #[serde(default)]
+    pub chat_name: String,
+    #[serde(default)]
+    pub info: Option<Info>,
+    #[serde(default)]
+    pub picture: Option<Picture>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ElementKind {
+    Text,
+    Image,
+    Webcam,
+    Chat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shape {
+    #[default]
+    Square,
+    Rounded,
+    Round,
+}
+
+/// Something drawn on the stream. The place is a part of the picture, from 0 to 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Element {
+    pub id: String,
+    pub kind: ElementKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default = "opaque")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub picture: PathBuf,
+    #[serde(default)]
+    pub camera: String,
+    #[serde(default)]
+    pub mirror: bool,
+    #[serde(default)]
+    pub shape: Shape,
+    #[serde(default)]
+    pub text_size: f32,
+    /// What the window needs to edit a text or an image again.
+    #[serde(default)]
+    pub design: serde_json::Value,
+}
+
+fn opaque() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scenes {
+    pub wide: Vec<Element>,
+    pub tall: Vec<Element>,
+}
+
+impl Scenes {
+    pub fn all(&self) -> impl Iterator<Item = &Element> {
+        self.wide.iter().chain(&self.tall)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Streaming {
     pub channels: Vec<Channel>,
+    pub info: Info,
     pub tall: bool,
     pub capture: Capture,
+    pub scenes: Scenes,
     pub audio: Audio,
     pub start_key: String,
+}
+
+impl Streaming {
+    pub fn picture(&self, channel: &Channel) -> Picture {
+        let Capture { height, fps, bitrate, .. } = self.capture;
+        channel.picture.clone().unwrap_or(Picture { tall: self.tall, height, fps, bitrate })
+    }
+
+    pub fn info<'a>(&'a self, channel: &'a Channel) -> &'a Info {
+        channel.info.as_ref().unwrap_or(&self.info)
+    }
 }
 
 impl Default for Streaming {
     fn default() -> Self {
         Self {
             channels: Vec::new(),
+            info: Info { follow_game: true, ..Default::default() },
             tall: false,
             capture: Capture { height: 1080, bitrate: 6, ..Default::default() },
+            scenes: Scenes::default(),
             audio: Audio { separate: false, ..Default::default() },
             start_key: String::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatWindow {
+    pub open_with_stream: bool,
+    pub overlay: bool,
+    pub overlay_key: String,
+    pub text_size: f32,
+    pub shade: f32,
+    pub place: Option<Place>,
+}
+
+impl Default for ChatWindow {
+    fn default() -> Self {
+        Self { open_with_stream: false, overlay: false, overlay_key: String::new(), text_size: 14.0, shade: 0.4, place: None }
     }
 }
 
@@ -261,6 +422,7 @@ pub struct Settings {
     pub recording: Recording,
     pub clipping: Clipping,
     pub streaming: Streaming,
+    pub chat: ChatWindow,
     pub uploading: Uploading,
     pub games: BTreeMap<String, GameRule>,
 }
@@ -291,11 +453,26 @@ impl Settings {
         self.general.sound_volume = self.general.sound_volume.clamp(0.0, 1.0);
         self.streaming.channels.truncate(10);
         self.streaming.audio.separate = false;
+        for channel in &mut self.streaming.channels {
+            channel.chat_name = tidy_name(&channel.chat_name);
+            if let Some(picture) = &mut channel.picture {
+                picture.tidy();
+            }
+        }
+        for scene in [&mut self.streaming.scenes.wide, &mut self.streaming.scenes.tall] {
+            scene.truncate(20);
+            for element in scene {
+                element.opacity = element.opacity.clamp(0.0, 1.0);
+                element.text_size = element.text_size.clamp(0.0, 0.2);
+            }
+        }
+        self.chat.text_size = self.chat.text_size.clamp(10.0, 28.0);
+        self.chat.shade = self.chat.shade.clamp(0.0, 1.0);
         let live = &mut self.streaming.capture;
         live.codec = "h264".into();
-        live.height = if live.height == 0 { 1080 } else { live.height.clamp(360, 1440) };
-        live.fps = live.fps.min(60);
-        live.bitrate = live.bitrate.min(50);
+        let mut picture = Picture { tall: false, height: live.height, fps: live.fps, bitrate: live.bitrate };
+        picture.tidy();
+        (live.height, live.fps, live.bitrate) = (picture.height, picture.fps, picture.bitrate);
         for (capture, audio) in [
             (&mut self.recording.capture, &mut self.recording.audio),
             (&mut self.clipping.capture, &mut self.clipping.audio),
@@ -341,5 +518,17 @@ mod tests {
         assert_eq!(settings.clipping.auto_start, AutoStart::GameDetected);
         assert_eq!(settings.clipping.save_key, "num 8");
         assert_eq!(settings.recording.auto_start, AutoStart::Off);
+    }
+
+    #[test]
+    fn channels_from_before_the_login_keep_working() {
+        let old = r#"{"streaming":{"channels":[{"id":"a","platform":"twitch","name":"twitch","server":"rtmps://x/app","enabled":true}],"tall":true,"capture":{"height":720,"fps":144,"bitrate":4}}}"#;
+        let mut settings: Settings = serde_json::from_str(old).unwrap();
+        settings.tidy();
+        let channel = &settings.streaming.channels[0];
+        assert!(!channel.login && channel.info.is_none());
+        let picture = settings.streaming.picture(channel);
+        assert_eq!(picture, Picture { tall: true, height: 720, fps: 60, bitrate: 4 });
+        assert_eq!(picture.size(), (720, 1280));
     }
 }

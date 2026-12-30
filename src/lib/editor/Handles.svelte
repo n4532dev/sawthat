@@ -4,7 +4,7 @@
   import { isShown } from './overlays'
 
   interface Props {
-    edits: Edits
+    edits: Pick<Edits, 'overlays' | 'mark' | 'select' | 'isSelected'>
     time: number
     view: Crop
     onedit: () => void
@@ -30,6 +30,7 @@
   let from: { x: number; y: number; overlay: Overlay; side: number[] | 'move' | 'rotate' } | null = null
 
   const keepsShape = (o: Overlay) => o.kind === 'text' || o.kind === 'image'
+  const rotates = (o: Overlay) => !['blur', 'webcam', 'chat'].includes(o.kind)
   const shown = $derived(edits.overlays.map((o, i) => ({ o, i, selected: edits.isSelected('overlay', i) })).filter(({ o }) => isShown(o, time)))
 
   function down(e: PointerEvent, i: number) {
@@ -122,7 +123,7 @@
         {#each keepsShape(o) ? corners : [...sides, ...corners] as [sx, sy]}
           <i data-side="{sx},{sy}" style:left="{(sx + 1) * 50}%" style:top="{(sy + 1) * 50}%" style:cursor={sx && sy ? (sx === sy ? 'nwse-resize' : 'nesw-resize') : sx ? 'ew-resize' : 'ns-resize'}></i>
         {/each}
-        {#if o.kind !== 'blur'}<i class="rotate" data-side="rotate"></i>{/if}
+        {#if rotates(o)}<i class="rotate" data-side="rotate"></i>{/if}
       {/if}
     </div>
   {/each}

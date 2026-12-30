@@ -30,6 +30,7 @@
     <button role="menuitem" onclick={act(api.toggleRecording)}>{status.recording ? 'stop recording' : 'start recording'}</button>
     <button role="menuitem" onclick={act(api.saveClip)}>save clip</button>
     <button role="menuitem" onclick={act(api.toggleStream)}>{status.streaming ? 'end stream' : 'go live'}</button>
+    <button role="menuitem" onclick={act(() => api.showChat(false))}>open chat</button>
     <hr />
     <button role="menuitem" onclick={act(api.quit)}>quit</button>
   </div>

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use base64::prelude::{Engine, BASE64_STANDARD};
 use crossbeam_channel::{bounded, Sender};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -14,10 +15,13 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
+use crate::chat;
 use crate::controller::{Event, Shared, Status};
 use crate::devices::{self, AudioDevices, Display, Endpoint};
 use crate::engine::audio::{Mixer, SourceSpec, TrackSpec, RATE};
+use crate::engine::camera;
 use crate::engine::clock::{self, SECOND};
+use crate::engine::scene;
 use crate::engine::sink::{peaks_path, stem_path};
 use crate::fonts::{self, Font};
 use crate::games;
@@ -25,7 +29,8 @@ use crate::hotkeys::{self, Action};
 use crate::installed::{self, Installed};
 use crate::library::{self, Item};
 use crate::media::{self, Export, ExportState, Job};
-use crate::settings::{Audio, General, Platform, Settings};
+use crate::platforms;
+use crate::settings::{write_atomic, Audio, Category, General, Platform, Settings};
 use crate::shortcuts::{self, Place, Shortcuts};
 use crate::sounds::{self, Sound};
 use crate::updates::{self, NewVersion, Updates};
@@ -79,6 +84,8 @@ pub fn set_settings(handle: AppHandle, app: State<App>, mut settings: Settings) 
     settings.tidy();
     let moved = {
         let mut current = app.shared.settings.lock();
+        // the chat window can move while the settings are open, and nothing else changes its place
+        settings.chat.place = current.chat.place;
         if current.general.start_with_windows != settings.general.start_with_windows {
             let autostart = handle.autolaunch();
             if settings.general.start_with_windows { autostart.enable() } else { autostart.disable() }.map_err(text)?;
@@ -87,11 +94,12 @@ pub fn set_settings(handle: AppHandle, app: State<App>, mut settings: Settings) 
         *current = settings;
         current.save(&app.shared.settings_file).map_err(text)?;
         crate::bind_hotkeys(&current);
-        let kept: Vec<_> = current.streaming.channels.iter().map(|c| vault::stream_key(&c.id)).collect();
-        app.shared.vault.retain(|name| !name.starts_with("stream:") || kept.iter().any(|k| k == name)).map_err(text)?;
+        let kept: Vec<_> = current.streaming.channels.iter().flat_map(|c| [vault::stream_key(&c.id), vault::chat_address(&c.id)]).collect();
+        app.shared.vault.retain(|name| !(name.starts_with("stream:") || name.starts_with("chat:")) || kept.iter().any(|k| k == name)).map_err(text)?;
         moved
     };
     app.shared.uploads.wake();
+    let _ = handle.emit_to("chat", "settings", app.shared.settings.lock().clone());
     if moved {
         crate::allow_folders(&handle, &app.shared);
         app.shared.sync_library();
@@ -298,6 +306,8 @@ pub fn open_folder(app: State<App>) -> Reply<()> {
 pub enum Link {
     Github,
     Website,
+    Privacy,
+    YoutubeTerms,
 }
 
 #[tauri::command]
@@ -305,6 +315,8 @@ pub fn open_link(link: Link) -> Reply<()> {
     let url = match link {
         Link::Github => "https://github.com/n4532dev",
         Link::Website => "https://noahdev.top",
+        Link::Privacy => "https://noahdev.top/privacy",
+        Link::YoutubeTerms => "https://www.youtube.com/t/terms",
     };
     explorer(&[url.as_ref()])
 }
@@ -529,6 +541,128 @@ pub fn open_stream_page(platform: Platform) -> Reply<()> {
 }
 
 #[tauri::command]
+pub fn list_logins(app: State<App>) -> Vec<platforms::State> {
+    app.shared.platforms.states()
+}
+
+#[tauri::command]
+pub async fn connect_platform(handle: AppHandle, platform: Platform) -> Reply<()> {
+    let shared = handle.state::<App>().shared.clone();
+    tauri::async_runtime::spawn_blocking(move || shared.platforms.connect(platform))
+        .await
+        .map_err(text)?
+        .inspect_err(|e| log::warn!("{platform:?} was not connected: {e:#}"))
+        .map_err(text)
+}
+
+#[tauri::command]
+pub fn cancel_platform(app: State<App>) {
+    app.shared.platforms.cancel_connect();
+}
+
+#[tauri::command]
+pub async fn disconnect_platform(handle: AppHandle, platform: Platform) -> Reply<()> {
+    let shared = handle.state::<App>().shared.clone();
+    tauri::async_runtime::spawn_blocking(move || shared.platforms.disconnect(platform)).await.map_err(text)?.map_err(text)
+}
+
+#[tauri::command]
+pub async fn find_categories(handle: AppHandle, search: String) -> Reply<Vec<Category>> {
+    let shared = handle.state::<App>().shared.clone();
+    tauri::async_runtime::spawn_blocking(move || platforms::twitch::categories(&shared.platforms.twitch, search.trim())).await.map_err(text)?.map_err(text)
+}
+
+#[tauri::command]
+pub fn set_chat_address(app: State<App>, id: String, address: String) -> Reply<()> {
+    let (name, address) = (vault::chat_address(&id), address.trim());
+    if address.is_empty() {
+        return app.shared.vault.remove(&name).map_err(text);
+    }
+    chat::check_address(address).and_then(|_| app.shared.vault.set(&name, address)).map_err(text)
+}
+
+#[tauri::command]
+pub fn list_chat_addresses(app: State<App>) -> Vec<String> {
+    let channels = app.shared.settings.lock().streaming.channels.clone();
+    channels.into_iter().map(|c| c.id).filter(|id| app.shared.vault.has(&vault::chat_address(id))).collect()
+}
+
+#[tauri::command(async)]
+pub fn list_cameras() -> Reply<Vec<Endpoint>> {
+    camera::list().map_err(text)
+}
+
+/// One picture of a webcam as raw rgba, with its width and height in front.
+#[tauri::command(async)]
+pub fn camera_picture(id: String) -> Reply<Response> {
+    let mut picture = camera::snapshot(&id).map_err(text)?;
+    picture.pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    let mut bytes = [picture.width.to_le_bytes(), picture.height.to_le_bytes()].concat();
+    bytes.append(&mut picture.pixels);
+    Ok(Response::new(bytes))
+}
+
+/// Keeps the finished picture of a text or an image, so nothing has to be drawn while streaming.
+#[tauri::command(async)]
+pub fn save_element(app: State<App>, picture: String) -> Reply<PathBuf> {
+    let bytes = BASE64_STANDARD.decode(picture).map_err(text)?;
+    scene::decode(&bytes).map_err(text)?;
+    let path = app.shared.data_dir.join("scene").join(format!("{}.png", library::new_id()));
+    write_atomic(&path, &bytes).map_err(text)?;
+    Ok(path)
+}
+
+#[tauri::command(async)]
+pub fn import_element(app: State<App>, path: PathBuf) -> Reply<PathBuf> {
+    media::import_image(&path, &app.shared.data_dir.join("scene")).map_err(text)
+}
+
+/// Removes the pictures of elements that are not on any stream anymore.
+pub fn tidy_scene(data_dir: &Path, settings: &Settings) {
+    let dir = data_dir.join("scene");
+    let scenes = &settings.streaming.scenes;
+    let used: Vec<_> = scenes.all().flat_map(|e| [Some(e.picture.clone()), e.design["path"].as_str().map(PathBuf::from)]).flatten().collect();
+    for folder in [dir.join("images"), dir] {
+        for file in fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.is_file()) {
+            if !used.contains(&file) {
+                let _ = fs::remove_file(file);
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct ChatState {
+    messages: Vec<chat::Message>,
+    sources: Vec<chat::Source>,
+}
+
+#[tauri::command]
+pub fn get_chat(app: State<App>) -> ChatState {
+    let chat = &app.shared.chat;
+    ChatState { messages: chat.latest(usize::MAX).iter().map(|m| chat::Message::clone(m)).collect(), sources: chat.sources() }
+}
+
+#[tauri::command]
+pub async fn send_chat(handle: AppHandle, message: String, channel: Option<String>) -> Reply<()> {
+    let shared = handle.state::<App>().shared.clone();
+    tauri::async_runtime::spawn_blocking(move || shared.chat.send(&message, channel.as_deref(), &shared.platforms)).await.map_err(text)?.map_err(text)
+}
+
+#[tauri::command(async)]
+pub fn show_chat(handle: AppHandle, app: State<App>, overlay: bool) -> Reply<()> {
+    {
+        let mut settings = app.shared.settings.lock();
+        settings.chat.overlay = overlay;
+        settings.save(&app.shared.settings_file).map_err(text)?;
+        let _ = handle.emit("settings", settings.clone());
+    }
+    crate::open_chat(&handle);
+    crate::apply_chat_mode(&handle);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_uploads(app: State<App>) -> Vec<UploadJob> {
     app.shared.uploads.jobs()
 }
@@ -555,8 +689,9 @@ pub fn cancel_connect(app: State<App>) {
 }
 
 #[tauri::command]
-pub fn disconnect_account(app: State<App>, service: Service) -> Reply<()> {
-    app.shared.uploads.disconnect(&app.shared, service).map_err(text)
+pub async fn disconnect_account(handle: AppHandle, service: Service) -> Reply<()> {
+    let shared = handle.state::<App>().shared.clone();
+    tauri::async_runtime::spawn_blocking(move || shared.uploads.disconnect(&shared, service)).await.map_err(text)?.map_err(text)
 }
 
 #[tauri::command]
@@ -590,6 +725,16 @@ pub fn save_clip(app: State<App>) {
 #[tauri::command(async)]
 pub fn open_main(handle: AppHandle) {
     crate::open_window(&handle);
+}
+
+#[tauri::command(async)]
+pub fn close_main(handle: AppHandle, app: State<App>, end_stream: bool) {
+    if end_stream {
+        let _ = app.events.send(Event::EndStream);
+    }
+    if let Some(window) = handle.get_webview_window("main") {
+        let _ = window.destroy();
+    }
 }
 
 #[tauri::command(async)]

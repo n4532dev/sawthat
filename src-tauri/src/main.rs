@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat;
 mod commands;
 mod controller;
 mod devices;
@@ -10,7 +11,9 @@ mod hotkeys;
 mod installed;
 mod library;
 mod media;
+mod oauth;
 mod overlay;
+mod platforms;
 mod settings;
 mod shortcuts;
 mod sounds;
@@ -26,13 +29,15 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::unbounded;
 use parking_lot::Mutex;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, PhysicalPosition, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+use chat::Chat;
 use commands::App;
 use controller::{Event, Shared, Status};
 use hotkeys::Action;
 use library::Library;
-use settings::Settings;
+use platforms::Platforms;
+use settings::{Place, Settings};
 use uploads::Uploads;
 use vault::Vault;
 
@@ -59,7 +64,7 @@ pub fn open_window(app: &AppHandle) {
 }
 
 fn open_tray_menu(app: &AppHandle, at: PhysicalPosition<f64>) {
-    const SIZE: (f64, f64) = (180.0, 161.0);
+    const SIZE: (f64, f64) = (180.0, 189.0);
     if let Some(open) = app.get_webview_window("tray") {
         let _ = open.destroy();
         return;
@@ -82,8 +87,60 @@ fn open_tray_menu(app: &AppHandle, at: PhysicalPosition<f64>) {
     }
 }
 
+pub fn open_chat(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("chat") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        return;
+    }
+    let built = WebviewWindowBuilder::new(app, "chat", WebviewUrl::App("index.html#chat".into()))
+        .title("chat")
+        .inner_size(340.0, 560.0)
+        .min_inner_size(220.0, 160.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        // showing it later would take the focus away from a running game
+        .focused(false)
+        .content_protected(true)
+        .build();
+    let window = match built {
+        Ok(window) => window,
+        Err(e) => return log::error!("the chat could not open: {e}"),
+    };
+    let place = app.state::<App>().shared.settings.lock().chat.place;
+    // a display that is gone would leave the window out of reach
+    if let Some(place) = place.filter(|p| app.monitor_from_point(p.x as f64 + 40.0, p.y as f64 + 20.0).is_ok_and(|m| m.is_some())) {
+        let _ = window.set_size(PhysicalSize::new(place.width, place.height));
+        let _ = window.set_position(PhysicalPosition::new(place.x, place.y));
+    }
+    apply_chat_mode(app);
+}
+
+/// As an overlay the chat stays above the game and lets every click through.
+pub fn apply_chat_mode(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("chat") {
+        let overlay = app.state::<App>().shared.settings.lock().chat.overlay;
+        let _ = window.set_always_on_top(overlay);
+        let _ = window.set_ignore_cursor_events(overlay);
+        let _ = window.set_skip_taskbar(overlay);
+        let _ = window.set_focusable(!overlay);
+    }
+}
+
+fn remember_chat_place(shared: &Shared) {
+    let Some(place) = shared.chat_place.lock().take() else { return };
+    let mut settings = shared.settings.lock();
+    settings.chat.place = Some(place);
+    if let Err(e) = settings.save(&shared.settings_file) {
+        log::error!("settings could not be saved: {e:#}");
+    }
+    let _ = shared.app.emit("settings", settings.clone());
+}
+
 pub fn stop_capture(app: &AppHandle) {
     let state = app.state::<App>();
+    remember_chat_place(&state.shared);
     let (done, finished) = unbounded();
     if state.events.send(Event::Quit(done)).is_ok() {
         let _ = finished.recv();
@@ -103,6 +160,7 @@ pub fn allow_folders(app: &AppHandle, shared: &Shared) {
     let scope = app.asset_protocol_scope();
     let _ = scope.allow_directory(&shared.settings.lock().general.folder, true);
     let _ = scope.allow_directory(shared.data_dir.join("cache"), true);
+    let _ = scope.allow_directory(shared.data_dir.join("scene"), true);
 }
 
 pub fn bind_hotkeys(settings: &Settings) {
@@ -112,6 +170,7 @@ pub fn bind_hotkeys(settings: &Settings) {
         (&settings.clipping.toggle_key, Action::ToggleClipping),
         (&settings.clipping.save_key, Action::SaveClip),
         (&settings.streaming.start_key, Action::StartStopStream),
+        (&settings.chat.overlay_key, Action::ToggleChatOverlay),
     ]);
 }
 
@@ -126,13 +185,18 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let settings_file = data_dir.join("settings.json");
     let settings = Settings::load(&settings_file, &app.path().video_dir()?);
     bind_hotkeys(&settings);
+    commands::tidy_scene(&data_dir, &settings);
 
+    let vault = Arc::new(Vault::open(data_dir.join("accounts.dat")));
     let shared = Arc::new(Shared {
         app: app.clone(),
         library: Library::load(data_dir.join("library.json"), data_dir.join("cache")),
         settings: Mutex::new(settings),
         settings_file,
-        vault: Vault::open(data_dir.join("accounts.dat")),
+        platforms: Arc::new(Platforms::new(&vault)),
+        chat: Chat::new(Some(app.clone())),
+        chat_place: Mutex::new(None),
+        vault,
         uploads: Uploads::load(data_dir.join("uploads.json")),
         data_dir,
         status: Mutex::new(Status::default()),
@@ -142,6 +206,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     allow_folders(app, &shared);
 
     let (events, incoming) = unbounded();
+    let app_state = App::new(shared.clone(), events.clone());
     let (actions, pressed) = unbounded();
     hotkeys::start(actions);
     overlay::start();
@@ -150,15 +215,19 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         thread::spawn(move || pressed.iter().for_each(|action| drop(events.send(Event::Action(action)))));
     }
     {
-        let shared = shared.clone();
-        thread::Builder::new().name("controller".into()).spawn(move || controller::run(shared, incoming))?;
+        let (shared, events) = (shared.clone(), events.clone());
+        thread::Builder::new().name("controller".into()).spawn(move || controller::run(shared, events, incoming))?;
     }
     {
         let shared = shared.clone();
         thread::Builder::new().name("uploads".into()).spawn(move || uploads::run(shared))?;
     }
+    {
+        let platforms = shared.platforms.clone();
+        thread::spawn(move || platforms.refresh_profile());
+    }
     shared.sync_library();
-    app.manage(App::new(shared, events));
+    app.manage(app_state);
 
     TrayIconBuilder::with_id("tray")
         .icon(app.default_window_icon().unwrap().clone())
@@ -244,12 +313,43 @@ fn main() {
             commands::retry_upload,
             commands::cancel_upload,
             commands::open_upload,
+            commands::list_logins,
+            commands::connect_platform,
+            commands::cancel_platform,
+            commands::disconnect_platform,
+            commands::find_categories,
+            commands::set_chat_address,
+            commands::list_chat_addresses,
+            commands::list_cameras,
+            commands::camera_picture,
+            commands::save_element,
+            commands::import_element,
+            commands::get_chat,
+            commands::send_chat,
+            commands::show_chat,
             commands::open_main,
+            commands::close_main,
             commands::quit_app,
         ])
         .on_window_event(|window, event| {
+            if let (WindowEvent::CloseRequested { api, .. }, "main") = (event, window.label()) {
+                if window.state::<App>().shared.status.lock().streaming {
+                    api.prevent_close();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    let _ = window.emit("close-asked", ());
+                }
+            }
             if let (WindowEvent::Focused(false), "tray") = (event, window.label()) {
                 let _ = window.destroy();
+            }
+            if let (WindowEvent::Moved(_) | WindowEvent::Resized(_), "chat") = (event, window.label()) {
+                if let (Ok(at), Ok(size), Ok(false)) = (window.outer_position(), window.inner_size(), window.is_minimized()) {
+                    *window.state::<App>().shared.chat_place.lock() = Some(Place { x: at.x, y: at.y, width: size.width, height: size.height });
+                }
+            }
+            if let (WindowEvent::Destroyed, "chat") = (event, window.label()) {
+                remember_chat_place(&window.state::<App>().shared);
             }
             if let (WindowEvent::Destroyed, "main") = (event, window.label()) {
                 let app = window.app_handle();

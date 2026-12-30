@@ -47,6 +47,14 @@ body,
   pointer-events: none;
 }
 
+:root.overlay #app {
+  background: rgb(17 17 17 / var(--shade));
+}
+
+:root.overlay #app::after {
+  border-color: transparent;
+}
+
 .maximized {
   --round-window: 0;
 }

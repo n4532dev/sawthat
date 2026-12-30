@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::av::{Frame, FramePool};
 use super::clock::{self, SECOND};
+use super::layers::{Layer, Painter};
 use super::mirror::Mirror;
 use crate::devices;
 
@@ -43,7 +44,7 @@ pub enum Target {
 pub struct Gpu {
     pub device: ID3D11Device,
     pub vendor: u32,
-    context: ID3D11DeviceContext,
+    pub(super) context: ID3D11DeviceContext,
     luid: (u32, i32),
 }
 
@@ -84,7 +85,7 @@ impl Gpu {
         Ok(Self { device, context, vendor: desc.VendorId, luid: (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart) })
     }
 
-    fn texture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    pub(super) fn texture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -127,6 +128,7 @@ enum Command {
     Gpu(Target, Sender<Result<Gpu>>),
     Add(u64, Stream),
     Retarget(u64, Target),
+    Decorate(u64, Vec<Layer>),
     Remove(u64, Sender<()>),
 }
 
@@ -157,6 +159,10 @@ pub fn add(stream: Stream) -> StreamHandle {
 impl StreamHandle {
     pub fn retarget(&self, target: Target) {
         let _ = commands().send(Command::Retarget(self.0, target));
+    }
+
+    pub fn decorate(&self, layers: Vec<Layer>) {
+        let _ = commands().send(Command::Decorate(self.0, layers));
     }
 }
 
@@ -196,6 +202,28 @@ struct Active {
     last_pts: i64,
     sent_pts: i64,
     scaler: Option<Scaler>,
+    layers: Vec<Layer>,
+    stage: Option<Stage>,
+}
+
+/// The finished picture with its layers, on its way to the encoder.
+struct Stage {
+    texture: ID3D11Texture2D,
+    painter: Painter,
+    scaler: Scaler,
+}
+
+impl Stage {
+    fn new(gpu: &Gpu, stream: &Stream) -> Result<Self> {
+        let texture = gpu.texture(stream.width, stream.height)?;
+        let painter = Painter::new(gpu, &texture, stream.width, stream.height)?;
+        Ok(Self { texture, painter, scaler: Scaler::new(gpu, stream.width, stream.height, stream.fill, true)? })
+    }
+
+    fn compose(&mut self, gpu: &Gpu, image: Option<(&ID3D11Texture2D, u32, u32)>, layers: &[Layer]) -> Result<()> {
+        self.scaler.convert(gpu, image, &self.texture, 0)?;
+        self.painter.draw(layers)
+    }
 }
 
 fn run(rx: Receiver<Command>) {
@@ -244,7 +272,7 @@ fn run(rx: Receiver<Command>) {
                 continue;
             }
             Some(Command::Add(id, stream)) => {
-                streams.insert(id, Active { stream, key: None, resolved: 0, foreground: 0, last_pts: -1, sent_pts: -1, scaler: None });
+                streams.insert(id, Active { stream, key: None, resolved: 0, foreground: 0, last_pts: -1, sent_pts: -1, scaler: None, layers: Vec::new(), stage: None });
                 continue;
             }
             Some(Command::Retarget(id, target)) => {
@@ -252,6 +280,12 @@ fn run(rx: Receiver<Command>) {
                     active.stream.target = target;
                     active.key = None;
                     active.resolved = 0;
+                }
+                continue;
+            }
+            Some(Command::Decorate(id, layers)) => {
+                if let Some(active) = streams.get_mut(&id) {
+                    active.layers = layers;
                 }
                 continue;
             }
@@ -350,10 +384,23 @@ fn submit(gpu: &Gpu, active: &mut Active, source: Option<&mut Source>, pts: i64)
     let pts = if first { 0 } else { pts };
     let (frame, texture, index) = stream.pool.get().context("no free gpu frame")?;
     if active.scaler.is_none() {
-        active.scaler = Some(Scaler::new(gpu, stream.width, stream.height, stream.fill)?);
+        active.scaler = Some(Scaler::new(gpu, stream.width, stream.height, stream.fill, false)?);
     }
     let scaler = active.scaler.as_mut().unwrap();
-    scaler.convert(gpu, image.as_ref().map(|(t, w, h)| (t, *w, *h)), &texture, index)?;
+    let image = image.as_ref().map(|(t, w, h)| (t, *w, *h));
+    if active.layers.is_empty() {
+        scaler.convert(gpu, image, &texture, index)?;
+    } else {
+        if active.stage.is_none() {
+            active.stage = Some(Stage::new(gpu, stream)?);
+        }
+        let stage = active.stage.as_mut().unwrap();
+        if let Err(e) = stage.compose(gpu, image, &active.layers) {
+            active.stage = None;
+            return Err(e);
+        }
+        scaler.convert(gpu, Some((&stage.texture, stream.width, stream.height)), &texture, index)?;
+    }
     let group = if stream.live { fps * 2 } else { fps };
     let key = first || pts / group != active.sent_pts / group;
     stream.frames.try_send(FrameMsg { frame, pts, key }).map_err(|_| anyhow!("the encoder is behind"))?;
@@ -658,13 +705,14 @@ struct Scaler {
     width: u32,
     height: u32,
     fill: bool,
+    rgb: bool,
     processor: Option<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
     blank: Option<ID3D11Texture2D>,
 }
 
 impl Scaler {
-    fn new(gpu: &Gpu, width: u32, height: u32, fill: bool) -> Result<Self> {
-        Ok(Self { video: gpu.device.cast()?, context: gpu.context.cast()?, width, height, fill, processor: None, blank: None })
+    fn new(gpu: &Gpu, width: u32, height: u32, fill: bool, rgb: bool) -> Result<Self> {
+        Ok(Self { video: gpu.device.cast()?, context: gpu.context.cast()?, width, height, fill, rgb, processor: None, blank: None })
     }
 
     fn convert(&mut self, gpu: &Gpu, image: Option<(&ID3D11Texture2D, u32, u32)>, output: &ID3D11Texture2D, slice: u32) -> Result<()> {
@@ -741,7 +789,8 @@ impl Scaler {
             let enumerator = self.video.CreateVideoProcessorEnumerator(&desc)?;
             let processor = self.video.CreateVideoProcessor(&enumerator, 0)?;
             self.context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            self.context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            let colors = if self.rgb { DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 } else { DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 };
+            self.context.VideoProcessorSetOutputColorSpace1(&processor, colors);
             self.context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             self.context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };

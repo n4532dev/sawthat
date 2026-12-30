@@ -2,8 +2,8 @@ use anyhow::Result;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 
-use super::oauth::Session;
 use super::transfer::{check, encode_path, refused, Chunks, Step, Upload, Uploaded, CHUNK, CHUNK_TIME};
+use crate::oauth::Session;
 
 const SESSIONS: &str = "https://content.dropboxapi.com/2/files/upload_session";
 
@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(done.size, Some(CHUNK + 100));
         assert_eq!(done.url, "https://www.dropbox.com/home/Apps/sawthat/clips/rust%20%26%20co");
         let asked: Vec<_> = asked.iter().collect();
-        assert_eq!(asked.iter().map(|(_, size)| *size as u64).collect::<Vec<_>>(), [0, CHUNK, 100, 100, 100]);
+        assert_eq!(asked.iter().map(|(_, body)| body.len() as u64).collect::<Vec<_>>(), [0, CHUNK, 100, 100, 100]);
         assert!(asked[1].0.starts_with("post /append_v2") && asked[1].0.contains(r#""offset":0"#) && asked[1].0.contains("authorization: bearer token"));
         assert!(asked[4].0.starts_with("post /finish") && asked[4].0.contains(r#""autorename":true"#));
         let _ = std::fs::remove_file(file.path);

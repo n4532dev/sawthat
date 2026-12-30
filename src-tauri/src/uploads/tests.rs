@@ -80,7 +80,7 @@ fn respond(stream: TcpStream, files: &Files) {
 }
 
 /// Answers one request after another with what the test wrote down, and hands back what was asked.
-pub fn script(answers: Vec<(u16, &'static str, &'static str)>) -> (String, Receiver<(String, usize)>) {
+pub fn script(answers: Vec<(u16, &'static str, &'static str)>) -> (String, Receiver<(String, Vec<u8>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (asked, requests) = unbounded();
@@ -93,8 +93,9 @@ pub fn script(answers: Vec<(u16, &'static str, &'static str)>) -> (String, Recei
             }
             let head = head.to_lowercase();
             let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).map_or(0, |l| l.parse().unwrap());
-            reader.read_exact(&mut vec![0; length]).unwrap();
-            asked.send((head, length)).unwrap();
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            asked.send((head, body)).unwrap();
             write!(reader.into_inner(), "HTTP/1.1 {status} x\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
         }
     });

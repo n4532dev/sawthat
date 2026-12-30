@@ -19,6 +19,8 @@ free game recorder for windows. press a key and the last moments of your game ar
 - **elements:** put text in any font on your pc, pictures, boxes, circles, arrows and blur on the video, and choose when each one shows
 - **fullscreen:** watch the edited video in a plain player before you export it
 - **streaming:** go live on twitch, youtube, kick, tiktok, facebook, instagram, x, rumble or your own rtmp server, on as many at once as your upload can take, while clipping and recording keep running
+- **on the stream:** put your webcam, the chat, text and images on the picture, and give every platform its own shape and quality
+- **chat:** twitch, youtube, kick and rumble together in one window, which can also lie over your game
 - **uploads:** send videos to google drive, dropbox, webdav or s3 with one click or on their own, and delete them from your pc afterwards
 - **quality:** up to 4k and 144 fps, in h.264, h.265 or av1, encoded on nvidia, amd or intel graphics cards
 
@@ -49,9 +51,23 @@ streaming has no hotkey until you set one, so you never go live by accident.
 
 ## streaming
 
-add your platforms under settings, streaming. each one needs the stream key from its website, and "get your key" opens the right page. tiktok, instagram and x also give you a server address, and tiktok and instagram give you new ones for every live.
+add your platforms under settings, streaming. what works depends on what each one lets apps do:
 
-every platform gets the same picture, so your upload has to carry the chosen quality once for each of them. when one connection drops, sawthat keeps the others going and connects that one again by itself.
+| platform | connect with | title and game | chat |
+| --- | --- | --- | --- |
+| twitch | sign in or stream key | both, with a sign in | read and write, with a sign in |
+| youtube | sign in or stream key | title, with a sign in | read and write, with a sign in |
+| kick | stream key | - | read, by channel name |
+| rumble | stream key | - | read, with your live stream api address |
+| tiktok, instagram, facebook, x | stream key | - | - |
+
+"get your key" opens the right page for a key. tiktok, instagram and x also give you a server address, and tiktok and instagram give you new ones for every live. youtube needs live streaming turned on for your channel first, which can take a day.
+
+your upload has to carry the chosen quality once for every platform. they share one picture unless you give one its own, such as a tall one for tiktok next to a wide one for twitch, and every different picture is encoded separately. when one connection drops, sawthat keeps the others going and connects that one again by itself.
+
+"arrange" puts your webcam, the chat, text and images on the stream. wide and tall pictures each have their own layout, and recordings and clips stay clean.
+
+the chat window is hidden from captures. laid over the game it stays on top and lets clicks through, which needs the game to run borderless or windowed. kick has no official way to read a chat without a server, so sawthat reads the same feed as its website, and that can stop working when kick changes it.
 
 with the area set to game, viewers only ever see the game. they get a black picture while no game is open.
 
@@ -88,18 +104,21 @@ the ignored tests need a gpu and a desktop. they read `SAWTHAT_TEST_DIR`, `SAWTH
 
 a debug build reads `SAWTHAT_DATA`, which points it at another folder for settings and library data.
 
-### google drive and dropbox
+### sign ins
 
-these two only work in builds that have an app id from each service. webdav and s3 need nothing. put the ids in `src-tauri/.env`, which stays out of version control, and build again:
+google drive, youtube, dropbox and twitch only work in builds that have an app id from each service. stream keys, webdav and s3 need nothing. put the ids in `src-tauri/.env`, which stays out of version control, and build again:
 
 ```
 SAWTHAT_GOOGLE_ID=
 SAWTHAT_GOOGLE_SECRET=
 SAWTHAT_DROPBOX_ID=
+SAWTHAT_TWITCH_ID=
 ```
 
 - **google:** in the [cloud console](https://console.cloud.google.com), turn on the google drive api, add the `drive.file` scope to the consent screen and make a client of the type desktop app. publish the consent screen, because accounts are signed out after 7 days while it is in testing
+- **youtube:** uses the same google client. turn on the youtube data api v3 in that project and add the `youtube` scope to the consent screen. a project gets 10,000 units a day for all its users together, and reading a chat takes 5 of them every 5 to 15 seconds, so ask google for more before many people use it
 - **dropbox:** in the [app console](https://www.dropbox.com/developers/apps), make a scoped app named `sawthat` with app folder access, turn on `files.content.write` and add the redirect uri `http://localhost:47813`. the id is the app key
+- **twitch:** in the [developer console](https://dev.twitch.tv/console/apps), register an app with the redirect url `http://localhost:47813`, the category broadcaster suite and the client type public. only the client id is needed
 
 ### releasing an update
 

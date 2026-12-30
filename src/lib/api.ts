@@ -4,7 +4,7 @@ export type AutoStart = 'off' | 'gameLaunch' | 'gameDetected' | 'sawthatLaunch'
 export type Keep = 'full' | 'firstHalf' | 'secondHalf'
 export type Sound = 'saved' | 'on' | 'off'
 export type ShortcutPlace = 'programs' | 'desktop'
-export type Link = 'github' | 'website'
+export type Link = 'github' | 'website' | 'privacy' | 'youtubeTerms'
 export type SourceKind = 'game' | 'defaultOutput' | 'defaultInput' | 'output' | 'input' | 'app'
 
 export interface Filters {
@@ -73,6 +73,78 @@ export interface Channel {
   name: string
   server: string
   enabled: boolean
+  login: boolean
+  chatName: string
+  info: Info | null
+  picture: Picture | null
+}
+
+export interface Category {
+  id: string
+  name: string
+}
+
+export interface Info {
+  title: string
+  followGame: boolean
+  category: Category | null
+  tags: string[]
+  privacy: 'public' | 'unlisted' | 'private'
+  forKids: boolean
+}
+
+export interface Picture {
+  tall: boolean
+  height: number
+  fps: number
+  bitrate: number
+}
+
+export type ElementKind = 'text' | 'image' | 'webcam' | 'chat'
+export type ElementShape = 'square' | 'rounded' | 'round'
+
+export interface StreamElement {
+  id: string
+  kind: ElementKind
+  x: number
+  y: number
+  w: number
+  h: number
+  hidden: boolean
+  opacity: number
+  picture: string
+  camera: string
+  mirror: boolean
+  shape: ElementShape
+  textSize: number
+  design: Overlay | null
+}
+
+export interface Login {
+  platform: Platform
+  available: boolean
+  name: string | null
+}
+
+export type Role = 'owner' | 'moderator' | 'vip' | 'subscriber' | 'verified'
+
+export interface ChatMessage {
+  id: string
+  platform: Platform
+  name: string
+  color: string | null
+  roles: Role[]
+  parts: { text: string; image: string | null }[]
+  paid: string | null
+}
+
+export interface ChatSource {
+  channel: string
+  platform: Platform
+  name: string
+  phase: 'connecting' | 'connected' | 'waiting'
+  note: string
+  writable: boolean
 }
 
 export type Service = 'google' | 'dropbox' | 'webdav' | 's3'
@@ -135,10 +207,19 @@ export interface Settings {
   }
   streaming: {
     channels: Channel[]
+    info: Info
     tall: boolean
     capture: Capture
+    scenes: Record<'wide' | 'tall', StreamElement[]>
     audio: Audio
     startKey: string
+  }
+  chat: {
+    openWithStream: boolean
+    overlay: boolean
+    overlayKey: string
+    textSize: number
+    shade: number
   }
   uploading: {
     to: Service | null
@@ -214,7 +295,7 @@ export interface Transition {
   duration: number
 }
 
-export type OverlayKind = 'text' | 'image' | 'box' | 'circle' | 'arrow' | 'blur'
+export type OverlayKind = 'text' | 'image' | 'box' | 'circle' | 'arrow' | 'blur' | 'webcam' | 'chat'
 export type TextStyle = 'plain' | 'shadow' | 'outline' | 'label'
 
 export interface Overlay {
@@ -363,6 +444,20 @@ export const api = {
   streamKeys: () => invoke<string[]>('list_stream_keys'),
   setStreamKey: (id: string, key: string) => invoke('set_stream_key', { id, key }),
   openStreamPage: (platform: Platform) => invoke('open_stream_page', { platform }),
+  logins: () => invoke<Login[]>('list_logins'),
+  connectPlatform: (platform: Platform) => invoke('connect_platform', { platform }),
+  cancelPlatform: () => invoke('cancel_platform'),
+  disconnectPlatform: (platform: Platform) => invoke('disconnect_platform', { platform }),
+  findCategories: (search: string) => invoke<Category[]>('find_categories', { search }),
+  chatAddresses: () => invoke<string[]>('list_chat_addresses'),
+  setChatAddress: (id: string, address: string) => invoke('set_chat_address', { id, address }),
+  cameras: () => invoke<Named[]>('list_cameras'),
+  cameraPicture: (id: string) => invoke<ArrayBuffer>('camera_picture', { id }),
+  saveElement: (picture: string) => invoke<string>('save_element', { picture }),
+  importElement: (path: string) => invoke<string>('import_element', { path }),
+  chat: () => invoke<{ messages: ChatMessage[]; sources: ChatSource[] }>('get_chat'),
+  sendChat: (message: string, channel: string | null) => invoke('send_chat', { message, channel }),
+  showChat: (overlay: boolean) => invoke('show_chat', { overlay }),
   uploads: () => invoke<Upload[]>('get_uploads'),
   accounts: () => invoke<Account[]>('list_accounts'),
   connect: (service: Service, details: Record<string, string>) => invoke('connect_account', { service, details }),
@@ -373,5 +468,6 @@ export const api = {
   cancelUpload: (job: string) => invoke('cancel_upload', { job }),
   openUpload: (id: string, service: Service) => invoke('open_upload', { id, service }),
   openWindow: () => invoke('open_main'),
+  closeMain: (endStream: boolean) => invoke('close_main', { endStream }),
   quit: () => invoke('quit_app'),
 }

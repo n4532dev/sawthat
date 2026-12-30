@@ -1,5 +1,5 @@
 import { listen } from '@tauri-apps/api/event'
-import { api, type Account, type ExportState, type Item, type NewVersion, type Service, type Settings, type Status, type Upload } from './api'
+import { api, type Account, type ExportState, type Item, type Login, type NewVersion, type Service, type Settings, type Status, type Upload } from './api'
 
 interface Notice {
   id: number
@@ -17,9 +17,11 @@ export const app = $state({
   exports: [] as ExportState[],
   uploads: [] as Upload[],
   accounts: [] as Account[],
+  logins: [] as Login[],
   notices: [] as Notice[],
   update: null as NewVersion | null,
   askUpdate: false,
+  askClose: false,
   updating: null as number | null,
 })
 
@@ -51,6 +53,10 @@ async function loadLibrary() {
 
 export async function loadAccounts() {
   app.accounts = await api.accounts()
+}
+
+export async function loadLogins() {
+  app.logins = await api.logins()
 }
 
 export const connected = () => app.accounts.filter((a) => a.connected).map((a) => a.service)
@@ -105,6 +111,9 @@ export async function start() {
     listen<Status>('status', (e) => {
       app.status = e.payload
     }),
+    listen('close-asked', () => {
+      app.askClose = true
+    }),
     listen('library', loadLibrary),
     listen<Settings>('settings', (e) => {
       if (!saveTimer) app.settings = e.payload
@@ -127,7 +136,7 @@ export async function start() {
       else if (state.error !== 'cancelled') notify(`export failed: ${state.error}`)
     }),
   ])
-  const [status, settings, uploads] = await Promise.all([api.status(), api.settings(), api.uploads(), loadLibrary(), loadAccounts()])
+  const [status, settings, uploads] = await Promise.all([api.status(), api.settings(), api.uploads(), loadLibrary(), loadAccounts(), loadLogins()])
   app.status = status
   app.settings = settings
   app.uploads = uploads

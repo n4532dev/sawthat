@@ -43,6 +43,8 @@
 
   .modal {
     width: 420px;
+    max-height: calc(100vh - 48px);
+    overflow-y: auto;
     padding: 22px 24px 24px;
     background: var(--surface);
     border: 1px solid var(--line-strong);

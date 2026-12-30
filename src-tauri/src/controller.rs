@@ -8,10 +8,12 @@ use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::chat::Chat;
 use crate::devices;
-use crate::engine::live::{Destination, Health, Phase};
+use crate::engine::live::{Health, Phase};
+use crate::engine::scene::Scene;
 use crate::engine::session::{AudioSpec, Output, Session, VideoSpec};
 use crate::engine::video::{target_size, Target};
 use crate::games::{Detector, Game};
@@ -19,10 +21,11 @@ use crate::hotkeys::Action;
 use crate::library::{self, Item, Kind, Library};
 use crate::media;
 use crate::overlay;
-use crate::settings::{Area, Audio, AutoStart, Capture, Keep, Settings};
+use crate::platforms::{self, youtube, Platforms, Ready};
+use crate::settings::{Area, Audio, AutoStart, Capture, Element, ElementKind, Info, Keep, Picture, Place, Scenes, Settings, Streaming};
 use crate::sounds::{self, Sound};
 use crate::uploads::Uploads;
-use crate::vault::{self, Vault};
+use crate::vault::Vault;
 
 const DESKTOP: &str = "desktop";
 const SHORTEST: f64 = 3.0;
@@ -30,6 +33,8 @@ const SHORTEST: f64 = 3.0;
 pub enum Event {
     Action(Action),
     SettingsChanged,
+    EndStream,
+    Prepared { ticket: u64, ready: Vec<Ready>, failed: Vec<String> },
     Quit(Sender<()>),
 }
 
@@ -68,8 +73,11 @@ pub struct Shared {
     pub status: Mutex<Status>,
     pub writing: Mutex<Vec<PathBuf>>,
     pub game: Mutex<Option<Game>>,
-    pub vault: Vault,
+    pub vault: Arc<Vault>,
     pub uploads: Uploads,
+    pub platforms: Arc<Platforms>,
+    pub chat: Arc<Chat>,
+    pub chat_place: Mutex<Option<Place>>,
 }
 
 impl Shared {
@@ -110,14 +118,51 @@ struct Active {
     source: (u32, u32),
 }
 
-struct Broadcast {
+/// One encode, shared by all channels that want the same picture.
+struct Outgoing {
     session: Session,
-    destinations: Vec<Arc<Destination>>,
+    picture: Picture,
+}
+
+struct Broadcast {
+    outgoing: Vec<Outgoing>,
+    ready: Vec<Ready>,
     phases: Vec<Phase>,
+    scene: Scene,
+    scenes: Scenes,
+    infos: Vec<Info>,
     capture: Capture,
+    audio: Audio,
     target: Target,
-    game_pid: Option<u32>,
+    game: Option<Game>,
     started: i64,
+}
+
+impl Broadcast {
+    fn arrange(&mut self, scenes: Scenes, shared: &Shared) {
+        let streams: Vec<_> = self.outgoing.iter().map(|o| (scene_of(&scenes, &o.picture), o.picture.size())).collect();
+        let layers = self.scene.arrange(&streams, &shared.chat, &shared.platforms.client);
+        for (outgoing, layers) in self.outgoing.iter().zip(layers) {
+            outgoing.session.decorate(layers);
+        }
+        self.scenes = scenes;
+    }
+
+    fn shows_chat(&self) -> bool {
+        self.outgoing.iter().flat_map(|o| scene_of(&self.scenes, &o.picture)).any(|e| e.kind == ElementKind::Chat && !e.hidden)
+    }
+
+    fn youtube(&self) -> Vec<youtube::Broadcast> {
+        self.ready.iter().filter_map(|r| r.broadcast.clone()).collect()
+    }
+}
+
+fn scene_of<'a>(scenes: &'a Scenes, picture: &Picture) -> &'a [Element] {
+    if picture.tall { &scenes.tall } else { &scenes.wide }
+}
+
+fn infos(streaming: &Streaming) -> Vec<Info> {
+    streaming.channels.iter().filter(|c| c.enabled && c.login).map(|c| streaming.info(c).clone()).collect()
 }
 
 struct Feature {
@@ -147,10 +192,13 @@ struct Controller {
     recording: Feature,
     clipping: Feature,
     broadcast: Option<Broadcast>,
+    preparing: Option<u64>,
+    tickets: u64,
+    events: Sender<Event>,
     changed_at: Option<Instant>,
 }
 
-pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
+pub fn run(shared: Arc<Shared>, sender: Sender<Event>, events: Receiver<Event>) {
     let now = Instant::now();
     let mut c = Controller {
         shared,
@@ -162,12 +210,17 @@ pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
         recording: Feature::new(Kind::Recording),
         clipping: Feature::new(Kind::Clip),
         broadcast: None,
+        preparing: None,
+        tickets: 0,
+        events: sender,
         changed_at: None,
     };
     loop {
         match events.recv_timeout(Duration::from_millis(700)) {
             Ok(Event::Action(action)) => c.act(action),
             Ok(Event::SettingsChanged) => c.changed_at = Some(Instant::now()),
+            Ok(Event::EndStream) => c.stop_stream(false),
+            Ok(Event::Prepared { ticket, ready, failed }) => c.go_live(ticket, ready, failed),
             Ok(Event::Quit(done)) => {
                 c.stop_stream(true);
                 c.stop(Kind::Recording, true);
@@ -181,6 +234,7 @@ pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
         c.follow_game();
         c.update();
         c.follow_stream();
+        c.follow_chat();
         c.publish();
     }
 }
@@ -206,107 +260,191 @@ impl Controller {
             Action::StartStopRecording => self.start_or_stop_recording(),
             Action::SaveClip => self.save_clip(),
             Action::StartStopStream => self.start_or_stop_stream(),
+            Action::ToggleChatOverlay => {
+                let app = &self.shared.app;
+                let open = app.get_webview_window("chat").is_some();
+                self.edit_settings(|s| s.chat.overlay = !(open && s.chat.overlay));
+                if open { crate::apply_chat_mode(app) } else { crate::open_chat(app) }
+            }
         }
     }
 
     fn start_or_stop_stream(&mut self) {
-        if self.broadcast.is_some() {
+        if self.broadcast.is_some() || self.preparing.is_some() {
             self.stop_stream(false);
             self.shared.notify("stream ended", "", Some(Sound::Off));
             return;
         }
+        let streaming = self.shared.settings.lock().streaming.clone();
+        if !streaming.channels.iter().any(|c| c.enabled) {
+            self.report_stream_error("turn on a platform in settings first");
+            return;
+        }
+        self.shared.status.lock().error = None;
+        self.tickets += 1;
+        let ticket = self.tickets;
+        self.preparing = Some(ticket);
+        let (shared, events, game) = (self.shared.clone(), self.events.clone(), self.game.as_ref().map(|g| g.name.clone()));
+        thread::spawn(move || {
+            let (ready, failed) = shared.platforms.prepare_all(&shared.vault, &streaming, game.as_deref());
+            let _ = events.send(Event::Prepared { ticket, ready, failed });
+        });
+    }
+
+    fn report_stream_error(&self, reason: &str) {
+        log::error!("could not go live: {reason}");
+        self.shared.notify("could not go live", reason, None);
+        self.shared.status.lock().error = Some(format!("could not go live: {reason}"));
+    }
+
+    fn go_live(&mut self, ticket: u64, ready: Vec<Ready>, failed: Vec<String>) {
+        if self.preparing != Some(ticket) {
+            end_broadcasts(&self.shared, ready.into_iter().filter_map(|r| r.broadcast).collect());
+            return;
+        }
+        self.preparing = None;
+        if ready.is_empty() {
+            self.report_stream_error(&failed.join(", "));
+            return;
+        }
         let settings = self.shared.settings.lock().clone();
-        if let Err(e) = self.start_stream(&settings) {
-            log::error!("could not go live: {e:#}");
-            self.shared.notify("could not go live", &e.to_string(), None);
-            self.shared.status.lock().error = Some(format!("could not go live: {e}"));
+        match self.open_broadcast(ready, &settings.streaming, chrono::Local::now().timestamp_millis()) {
+            Ok(()) => {
+                if !failed.is_empty() {
+                    self.shared.notify("not live everywhere", &failed.join(", "), None);
+                    self.shared.status.lock().error = Some(format!("not live on {}", failed.join(", ")));
+                }
+                if settings.chat.open_with_stream {
+                    crate::open_chat(&self.shared.app);
+                }
+            }
+            Err(e) => self.report_stream_error(&e.to_string()),
         }
     }
 
-    fn start_stream(&mut self, settings: &Settings) -> Result<()> {
-        let streaming = &settings.streaming;
-        let destinations = streaming
-            .channels
-            .iter()
-            .filter(|c| c.enabled)
-            .map(|c| {
-                let key = self.shared.vault.get(&vault::stream_key(&c.id)).ok_or_else(|| anyhow!("{} has no stream key", c.name))?;
-                Destination::new(&c.id, &c.name, &c.server, &key).map(Arc::new)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if destinations.is_empty() {
-            return Err(anyhow!("turn on a platform in settings first"));
-        }
-
+    fn open_broadcast(&mut self, ready: Vec<Ready>, streaming: &Streaming, started: i64) -> Result<()> {
         let capture = streaming.capture.clone();
         let game = self.game.as_ref();
         let (target, game_pid) = (live_target(&capture, game), game.map(|g| g.pid));
-        let wide = (capture.height * 16 / 9 + 1) & !1;
-        let (width, height) = if streaming.tall { (capture.height, wide) } else { (wide, capture.height) };
-        let video = VideoSpec {
-            target: target.clone(),
-            width,
-            height,
-            fps: capture.fps,
-            codec: capture.codec.clone(),
-            use_gpu: capture.use_gpu,
-            bitrate: capture.bitrate as i64 * 1_000_000,
-            cursor: capture.cursor,
-            fill: streaming.tall,
-        };
-        let sound = AudioSpec { tracks: streaming.audio.tracks.clone(), separate: false, game_pid, only_game: capture.area == Area::Game };
-        let session = Session::start(video, sound, Output::Live(destinations.clone()))?;
-        self.broadcast = Some(Broadcast {
-            session,
-            phases: vec![Phase::Connecting; destinations.len()],
-            destinations,
+        let mut pictures: Vec<Picture> = Vec::new();
+        for channel in &ready {
+            if !pictures.contains(&channel.picture) {
+                pictures.push(channel.picture.clone());
+            }
+        }
+        let outgoing = pictures
+            .into_iter()
+            .map(|picture| {
+                let (width, height) = picture.size();
+                let video = VideoSpec {
+                    target: target.clone(),
+                    width,
+                    height,
+                    fps: picture.fps,
+                    codec: capture.codec.clone(),
+                    use_gpu: capture.use_gpu,
+                    bitrate: picture.bitrate as i64 * 1_000_000,
+                    cursor: capture.cursor,
+                    fill: picture.tall,
+                };
+                let sound = AudioSpec { tracks: streaming.audio.tracks.clone(), separate: false, game_pid, only_game: capture.area == Area::Game };
+                let destinations = ready.iter().filter(|r| r.picture == picture).map(|r| r.destination.clone()).collect();
+                Ok(Outgoing { session: Session::start(video, sound, Output::Live(destinations))?, picture })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut broadcast = Broadcast {
+            outgoing,
+            phases: vec![Phase::Connecting; ready.len()],
+            ready,
+            scene: Scene::default(),
+            scenes: Scenes::default(),
+            infos: infos(streaming),
             capture,
+            audio: streaming.audio.clone(),
             target,
-            game_pid,
-            started: chrono::Local::now().timestamp_millis(),
-        });
-        self.shared.status.lock().error = None;
+            game: self.game.clone(),
+            started,
+        };
+        broadcast.arrange(streaming.scenes.clone(), &self.shared);
+        self.broadcast = Some(broadcast);
         Ok(())
     }
 
-    fn stop_stream(&mut self, wait: bool) {
+    fn stop_stream(&mut self, quitting: bool) {
+        self.preparing = None;
         let Some(broadcast) = self.broadcast.take() else { return };
+        let shared = self.shared.clone();
         let worker = thread::spawn(move || {
-            if let Err(e) = broadcast.session.stop() {
-                log::error!("the stream did not end cleanly: {e:#}");
+            let running = broadcast.youtube();
+            close_sessions(broadcast.outgoing);
+            // youtube ends it by itself as well, so there is no need to wait for it when quitting
+            if !quitting {
+                end_broadcasts(&shared, running);
             }
         });
-        if wait {
+        if quitting {
             let _ = worker.join();
+        }
+    }
+
+    /// Starts the encoders again without the platforms noticing more than a short gap.
+    fn restart_broadcast(&mut self) {
+        let Some(Broadcast { outgoing, ready, capture, audio, scenes, started, .. }) = self.broadcast.take() else { return };
+        close_sessions(outgoing);
+        let current = self.shared.settings.lock().streaming.clone();
+        if let Err(e) = self.open_broadcast(ready, &Streaming { capture, audio, scenes, ..current }, started) {
+            self.report_stream_error(&e.to_string());
         }
     }
 
     fn follow_stream(&mut self) {
         let Some(broadcast) = &mut self.broadcast else { return };
-        if broadcast.session.is_broken() {
-            self.stop_stream(true);
-            self.start_or_stop_stream();
+        if broadcast.outgoing.iter().any(|o| o.session.is_broken()) {
+            self.restart_broadcast();
             return;
         }
-        let target = live_target(&broadcast.capture, self.game.as_ref());
-        let game_pid = self.game.as_ref().map(|g| g.pid);
-        if target != broadcast.target || game_pid != broadcast.game_pid {
-            broadcast.session.retarget(target.clone(), game_pid);
-            broadcast.target = target;
-            broadcast.game_pid = game_pid;
+        let streaming = self.shared.settings.lock().streaming.clone();
+        if streaming.scenes != broadcast.scenes {
+            broadcast.arrange(streaming.scenes.clone(), &self.shared);
         }
-        for (destination, before) in broadcast.destinations.iter().zip(&mut broadcast.phases) {
-            let health = destination.health();
+
+        let name = |game: &Option<Game>| game.as_ref().map(|g| g.name.clone());
+        let (game, infos) = (name(&self.game), infos(&streaming));
+        if infos != broadcast.infos {
+            platforms::update_info(&self.shared, game, broadcast.youtube());
+            broadcast.infos = infos;
+        } else if game.is_some() && game != name(&broadcast.game) && infos.iter().any(|i| i.follow_game) {
+            platforms::update_info(&self.shared, game, Vec::new());
+        }
+
+        let target = live_target(&broadcast.capture, self.game.as_ref());
+        let pid = |game: &Option<Game>| game.as_ref().map(|g| g.pid);
+        if target != broadcast.target || pid(&self.game) != pid(&broadcast.game) {
+            for outgoing in &broadcast.outgoing {
+                outgoing.session.retarget(target.clone(), pid(&self.game));
+            }
+            broadcast.target = target;
+            broadcast.game = self.game.clone();
+        }
+        for (channel, before) in broadcast.ready.iter().zip(&mut broadcast.phases) {
+            let (name, health) = (&channel.destination.name, channel.destination.health());
             if health.phase == *before {
                 continue;
             }
             *before = health.phase;
             match health.phase {
-                Phase::Live => self.shared.notify("live", &destination.name, Some(Sound::On)),
-                Phase::Retrying => self.shared.notify(&format!("{} is not live", destination.name), health.error.as_deref().unwrap_or_default(), None),
+                Phase::Live => self.shared.notify("live", name, Some(Sound::On)),
+                Phase::Retrying => self.shared.notify(&format!("{name} is not live"), health.error.as_deref().unwrap_or_default(), None),
                 Phase::Connecting => {}
             }
         }
+    }
+
+    fn follow_chat(&self) {
+        let watched = self.shared.app.get_webview_window("chat").is_some() || self.broadcast.as_ref().is_some_and(Broadcast::shows_chat);
+        let channels = if watched { self.shared.settings.lock().streaming.channels.clone() } else { Vec::new() };
+        let running: Vec<_> = self.broadcast.iter().flat_map(Broadcast::youtube).filter(|b| !b.chat.is_empty()).map(|b| (b.channel, b.chat)).collect();
+        self.shared.chat.follow(&channels, &running, &self.shared.vault, &self.shared.platforms);
     }
 
     fn start_or_stop_recording(&mut self) {
@@ -621,9 +759,9 @@ impl Controller {
             clipping: self.clipping.active.is_some(),
             clipping_enabled: settings.clipping.enabled,
             clip_length: settings.clipping.length,
-            streaming: self.broadcast.is_some(),
+            streaming: self.broadcast.is_some() || self.preparing.is_some(),
             streaming_since: self.broadcast.as_ref().map_or(0, |b| b.started),
-            outlets: self.broadcast.iter().flat_map(|b| &b.destinations).map(|d| Outlet { id: d.id.clone(), name: d.name.clone(), health: d.health() }).collect(),
+            outlets: self.broadcast.iter().flat_map(|b| &b.ready).map(|r| &r.destination).map(|d| Outlet { id: d.id.clone(), name: d.name.clone(), health: d.health() }).collect(),
             saving: status.saving,
             error: status.error.clone(),
         };
@@ -681,6 +819,29 @@ fn finish_recording(shared: &Shared, active: Active) -> Result<Option<Item>> {
     shared.library.add(item.clone());
     done();
     Ok(Some(item))
+}
+
+fn close_sessions(outgoing: Vec<Outgoing>) {
+    let closing: Vec<_> = outgoing.into_iter().map(|o| thread::spawn(move || o.session.stop())).collect();
+    for session in closing {
+        if let Ok(Err(e)) = session.join() {
+            log::error!("the stream did not end cleanly: {e:#}");
+        }
+    }
+}
+
+fn end_broadcasts(shared: &Arc<Shared>, broadcasts: Vec<youtube::Broadcast>) {
+    if broadcasts.is_empty() {
+        return;
+    }
+    let shared = shared.clone();
+    thread::spawn(move || {
+        for broadcast in broadcasts {
+            if let Err(e) = youtube::end(&shared.platforms.youtube, &broadcast) {
+                log::info!("youtube ends the stream by itself: {e:#}");
+            }
+        }
+    });
 }
 
 fn live_target(capture: &Capture, game: Option<&Game>) -> Target {

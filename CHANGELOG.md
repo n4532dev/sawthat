@@ -1,5 +1,18 @@
 # changelog
 
+## 0.4.0
+
+**new**
+
+- sign in to twitch and youtube instead of copying a stream key
+- set the title, game, tags and who can watch in sawthat, for all platforms at once or for each on its own. the game can follow what you play
+- one chat window for twitch, youtube, kick and rumble, with sending to twitch and youtube
+- the chat window can lie over the game, where clicks go through it. viewers and recordings never see it
+- webcam, chat, text and images on the stream, with a layout for wide and one for tall pictures. they can be changed while live, and recordings stay clean
+- every platform can have its own shape, resolution, frame rate and quality
+- closing the window while live asks whether to end the stream
+- signing out of youtube also removes sawthat's access in your google account
+
 ## 0.3.0
 
 **new**

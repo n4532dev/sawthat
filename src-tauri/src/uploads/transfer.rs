@@ -64,7 +64,7 @@ pub fn refused(status: StatusCode, body: &str) -> anyhow::Error {
     match status {
         StatusCode::UNAUTHORIZED => anyhow!("the account has to be connected again"),
         StatusCode::FORBIDDEN => anyhow!("the account does not allow this"),
-        _ => anyhow!("the server refused the upload ({})", status.as_u16()),
+        _ => anyhow!("the server refused the request ({})", status.as_u16()),
     }
 }
 
