@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::media;
 use crate::settings::write_atomic;
+use crate::uploads::Service;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +48,8 @@ pub struct Item {
     pub tracks: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub uploads: BTreeMap<Service, String>,
 }
 
 pub struct Library {
@@ -205,6 +209,7 @@ impl Library {
             favorite: false,
             tracks: info.tracks,
             edit: None,
+            uploads: BTreeMap::new(),
         };
         if let Err(e) = media::make_previews(&item.path, item.duration, &self.cache_dir(&item.id)) {
             log::warn!("no preview for {}: {e:#}", path.display());

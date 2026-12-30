@@ -26,11 +26,11 @@ impl Layout {
         streams
     }
 
-    fn rate(&self, stream: usize) -> i64 {
+    pub fn rate(&self, stream: usize) -> i64 {
         if stream == 0 { self.fps as i64 } else { RATE }
     }
 
-    fn duration(&self, stream: usize) -> i64 {
+    pub fn duration(&self, stream: usize) -> i64 {
         if stream == 0 { 1 } else { AUDIO_FRAME as i64 }
     }
 }

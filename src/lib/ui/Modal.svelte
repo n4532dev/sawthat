@@ -52,8 +52,8 @@
     animation: rise 0.35s var(--ease);
   }
 
-  h2 {
-    margin-bottom: 10px;
+  .shade .modal h2 {
+    margin: 0 0 10px;
     font-size: 18px;
     font-weight: 600;
     letter-spacing: -0.025em;

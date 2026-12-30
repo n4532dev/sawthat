@@ -56,6 +56,9 @@ pub async fn install(app: &AppHandle) -> Result<()> {
     if state.is_exporting() {
         bail!("wait for the export to finish first");
     }
+    if state.shared.status.lock().streaming {
+        bail!("end the stream first");
+    }
     if state.updates.installing.swap(true, Ordering::Relaxed) {
         bail!("the update is already being installed");
     }
@@ -81,6 +84,9 @@ async fn download_and_run(app: &AppHandle, update: Update) -> Result<()> {
     })?;
     if app.state::<App>().is_exporting() {
         bail!("wait for the export to finish first");
+    }
+    if app.state::<App>().shared.status.lock().streaming {
+        bail!("end the stream first");
     }
 
     let app = app.clone();

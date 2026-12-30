@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  type Section = 'general' | 'recording' | 'clipping' | 'games'
+  type Section = 'general' | 'recording' | 'clipping' | 'streaming' | 'uploads' | 'games'
   let last: Section = 'general'
 </script>
 
@@ -19,7 +19,9 @@
   import { keeps, starts } from './options'
   import Row from './Row.svelte'
   import Shortcuts from './Shortcuts.svelte'
+  import Streaming from './Streaming.svelte'
   import Updates from './Updates.svelte'
+  import Uploads from './Uploads.svelte'
 
   let section = $state<Section>(last)
   $effect(() => {
@@ -42,7 +44,7 @@
 
 <div class="settings">
   <aside>
-    {#each ['general', 'recording', 'clipping', 'games'] as const as name}
+    {#each ['general', 'recording', 'clipping', 'streaming', 'uploads', 'games'] as const as name}
       <button class={['side-item', { on: section === name }]} aria-current={section === name ? 'page' : undefined} onclick={() => (section = name)}>{name}</button>
     {/each}
     <Links />
@@ -114,6 +116,10 @@
           </div>
           <CaptureOptions bind:capture={settings.clipping.capture} />
           <AudioTracks bind:audio={settings.clipping.audio} other={settings.recording.audio} otherName="recording" />
+        {:else if section === 'streaming'}
+          <Streaming />
+        {:else if section === 'uploads'}
+          <Uploads />
         {:else}
           <Games />
         {/if}

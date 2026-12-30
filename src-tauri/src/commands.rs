@@ -25,10 +25,12 @@ use crate::hotkeys::{self, Action};
 use crate::installed::{self, Installed};
 use crate::library::{self, Item};
 use crate::media::{self, Export, ExportState, Job};
-use crate::settings::{Audio, General, Settings};
+use crate::settings::{Audio, General, Platform, Settings};
 use crate::shortcuts::{self, Place, Shortcuts};
 use crate::sounds::{self, Sound};
 use crate::updates::{self, NewVersion, Updates};
+use crate::uploads::{Account, Job as UploadJob, Service};
+use crate::vault;
 
 type Reply<T> = Result<T, String>;
 
@@ -85,8 +87,11 @@ pub fn set_settings(handle: AppHandle, app: State<App>, mut settings: Settings) 
         *current = settings;
         current.save(&app.shared.settings_file).map_err(text)?;
         crate::bind_hotkeys(&current);
+        let kept: Vec<_> = current.streaming.channels.iter().map(|c| vault::stream_key(&c.id)).collect();
+        app.shared.vault.retain(|name| !name.starts_with("stream:") || kept.iter().any(|k| k == name)).map_err(text)?;
         moved
     };
+    app.shared.uploads.wake();
     if moved {
         crate::allow_folders(&handle, &app.shared);
         app.shared.sync_library();
@@ -165,6 +170,7 @@ pub fn open_editor(app: State<App>, id: String) -> Reply<Vec<EditorTrack>> {
     let library = &app.shared.library;
     let item = library.get(&id).map_err(text)?;
     let cache = library.cache_dir(&id);
+    app.shared.uploads.set_editing(Some(id));
     media::ensure_tracks(&item, &cache).map_err(text)?;
     let only = item.tracks.len() == 1;
     Ok(item
@@ -174,6 +180,11 @@ pub fn open_editor(app: State<App>, id: String) -> Reply<Vec<EditorTrack>> {
         .skip(if only { 0 } else { 1 })
         .map(|(i, name)| EditorTrack { name: name.clone(), audio: (!only).then(|| stem_path(&cache, i)), peaks: peaks_path(&cache, i) })
         .collect())
+}
+
+#[tauri::command]
+pub fn close_editor(app: State<App>) {
+    app.shared.uploads.set_editing(None);
 }
 
 #[tauri::command(async)]
@@ -209,7 +220,7 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
             if let Err(e) = media::make_previews(&path, info.duration, &cache) {
                 log::warn!("no preview: {e:#}");
             }
-            shared.library.add(Item {
+            let item = Item {
                 id: id.clone(),
                 kind: source.kind,
                 size: fs::metadata(&path)?.len(),
@@ -224,7 +235,10 @@ pub fn export_video(handle: AppHandle, app: State<App>, export: Export) -> Reply
                 favorite: false,
                 tracks,
                 edit: None,
-            });
+                uploads: Default::default(),
+            };
+            shared.library.add(item.clone());
+            shared.uploads.add_automatic(&shared, &item, true);
             Ok(())
         });
         let _ = fs::remove_dir_all(&work);
@@ -255,6 +269,17 @@ fn explorer(args: &[&std::ffi::OsStr]) -> Reply<()> {
     Command::new("explorer.exe").args(args).spawn().map(drop).map_err(text)
 }
 
+pub fn open_url(url: &str) -> anyhow::Result<()> {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    anyhow::ensure!(url.starts_with("https://"), "only web pages can be opened");
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL) };
+    anyhow::ensure!(opened.0 as usize > 32, "the browser could not be opened");
+    Ok(())
+}
+
 #[tauri::command]
 pub fn reveal_item(app: State<App>, id: String) -> Reply<()> {
     let item = app.shared.library.get(&id).map_err(text)?;
@@ -273,7 +298,6 @@ pub fn open_folder(app: State<App>) -> Reply<()> {
 pub enum Link {
     Github,
     Website,
-    Discord,
 }
 
 #[tauri::command]
@@ -281,7 +305,6 @@ pub fn open_link(link: Link) -> Reply<()> {
     let url = match link {
         Link::Github => "https://github.com/n4532dev",
         Link::Website => "https://noahdev.top",
-        Link::Discord => "https://discord.gg/XHU23pb7AH",
     };
     explorer(&[url.as_ref()])
 }
@@ -469,6 +492,94 @@ pub fn play_sound(app: State<App>, sound: Sound, general: General) {
 #[tauri::command]
 pub fn toggle_recording(app: State<App>) {
     let _ = app.events.send(Event::Action(Action::StartStopRecording));
+}
+
+#[tauri::command]
+pub fn toggle_stream(app: State<App>) {
+    let _ = app.events.send(Event::Action(Action::StartStopStream));
+}
+
+#[tauri::command]
+pub fn list_stream_keys(app: State<App>) -> Vec<String> {
+    let channels = app.shared.settings.lock().streaming.channels.clone();
+    channels.into_iter().map(|c| c.id).filter(|id| app.shared.vault.has(&vault::stream_key(id))).collect()
+}
+
+#[tauri::command]
+pub fn set_stream_key(app: State<App>, id: String, key: String) -> Reply<()> {
+    let name = vault::stream_key(&id);
+    let key = key.trim();
+    if key.is_empty() { app.shared.vault.remove(&name) } else { app.shared.vault.set(&name, key) }.map_err(text)
+}
+
+#[tauri::command]
+pub fn open_stream_page(platform: Platform) -> Reply<()> {
+    let url = match platform {
+        Platform::Twitch => "https://dashboard.twitch.tv/settings/stream",
+        Platform::Youtube => "https://www.youtube.com/live_dashboard",
+        Platform::Kick => "https://dashboard.kick.com/channel/stream",
+        Platform::Tiktok => "https://livecenter.tiktok.com/producer",
+        Platform::Facebook => "https://www.facebook.com/live/producer",
+        Platform::Instagram => "https://www.instagram.com",
+        Platform::X => "https://studio.x.com",
+        Platform::Rumble => "https://studio.rumble.com",
+        Platform::Custom => return Err("a custom server has no page".into()),
+    };
+    open_url(url).map_err(text)
+}
+
+#[tauri::command]
+pub fn get_uploads(app: State<App>) -> Vec<UploadJob> {
+    app.shared.uploads.jobs()
+}
+
+#[tauri::command]
+pub fn list_accounts(app: State<App>) -> Vec<Account> {
+    app.shared.uploads.accounts(&app.shared.vault)
+}
+
+#[tauri::command]
+pub async fn connect_account(handle: AppHandle, service: Service, details: serde_json::Value) -> Reply<()> {
+    let shared = handle.state::<App>().shared.clone();
+    // the http client is a blocking one, which is not allowed on the threads that run commands
+    tauri::async_runtime::spawn_blocking(move || shared.uploads.connect(service, details, &shared.vault))
+        .await
+        .map_err(text)?
+        .inspect_err(|e| log::warn!("{} was not connected: {e:#}", service.label()))
+        .map_err(text)
+}
+
+#[tauri::command]
+pub fn cancel_connect(app: State<App>) {
+    app.shared.uploads.cancel_connect();
+}
+
+#[tauri::command]
+pub fn disconnect_account(app: State<App>, service: Service) -> Reply<()> {
+    app.shared.uploads.disconnect(&app.shared, service).map_err(text)
+}
+
+#[tauri::command]
+pub fn upload_items(app: State<App>, ids: Vec<String>, service: Service, delete: bool) {
+    let items: Vec<_> = ids.iter().filter_map(|id| app.shared.library.get(id).ok()).collect();
+    app.shared.uploads.add(&app.shared, &items, service, false, delete);
+}
+
+#[tauri::command]
+pub fn retry_upload(app: State<App>, job: String) {
+    app.shared.uploads.retry(&app.shared, &job);
+}
+
+#[tauri::command]
+pub fn cancel_upload(app: State<App>, job: String) {
+    app.shared.uploads.cancel(&app.shared, &job);
+}
+
+#[tauri::command]
+pub fn open_upload(app: State<App>, id: String, service: Service) -> Reply<()> {
+    let item = app.shared.library.get(&id).map_err(text)?;
+    let url = item.uploads.get(&service).ok_or("this video was not uploaded there")?;
+    open_url(url).map_err(text)
 }
 
 #[tauri::command]

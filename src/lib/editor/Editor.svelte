@@ -92,7 +92,10 @@
       })
       .catch((e) => notify(String(e)))
       .finally(() => (loading = false))
-    return () => p.close()
+    return () => {
+      p.close()
+      api.closeEditor()
+    }
   })
 
   $effect(() => player?.setVolumes([...edits.volumes]))

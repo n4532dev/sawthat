@@ -18,6 +18,8 @@ free game recorder for windows. press a key and the last moments of your game ar
 - **transitions:** crossfade, fades through black or white, zoom, slides, covers, wipes, circles, doors and more between cuts, plus a fade at the start and end
 - **elements:** put text in any font on your pc, pictures, boxes, circles, arrows and blur on the video, and choose when each one shows
 - **fullscreen:** watch the edited video in a plain player before you export it
+- **streaming:** go live on twitch, youtube, kick, tiktok, facebook, instagram, x, rumble or your own rtmp server, on as many at once as your upload can take, while clipping and recording keep running
+- **uploads:** send videos to google drive, dropbox, webdav or s3 with one click or on their own, and delete them from your pc afterwards
 - **quality:** up to 4k and 144 fps, in h.264, h.265 or av1, encoded on nvidia, amd or intel graphics cards
 
 ## install
@@ -43,11 +45,28 @@ sawthat looks for a new version on github when its window opens and every few ho
 | f9 | start or stop recording |
 | ctrl+f9 | recording on or off |
 
+streaming has no hotkey until you set one, so you never go live by accident.
+
+## streaming
+
+add your platforms under settings, streaming. each one needs the stream key from its website, and "get your key" opens the right page. tiktok, instagram and x also give you a server address, and tiktok and instagram give you new ones for every live.
+
+every platform gets the same picture, so your upload has to carry the chosen quality once for each of them. when one connection drops, sawthat keeps the others going and connects that one again by itself.
+
+with the area set to game, viewers only ever see the game. they get a black picture while no game is open.
+
+## uploads
+
+connect an account under settings, uploads. videos land in a `sawthat` folder, sorted like on your pc. interrupted uploads continue, and unfinished ones start again the next time sawthat opens.
+
+a video is only deleted from your pc when the service has confirmed the size of the whole file, and it goes to the recycle bin. it also leaves the library.
+
 ## where things are
 
 - videos: `Videos\sawthat`, can be changed in settings
 - exports: an `exported` folder next to the videos of the same game, such as `recordings\rust\exported`
 - settings, library and previews: `%LOCALAPPDATA%\app.sawthat.desktop`
+- stream keys and accounts: `accounts.dat` in the same folder, encrypted so only your windows user can read it
 
 each video holds the full mix as its first audio track, followed by each separate track when those are on. filters are applied while recording, so the original sound is not kept.
 
@@ -68,6 +87,19 @@ npm run app
 the ignored tests need a gpu and a desktop. they read `SAWTHAT_TEST_DIR`, `SAWTHAT_SYNC_VIDEO` and `SAWTHAT_TEST_VIDEO`, and the filter ones read `SAWTHAT_SPEECH`, `SAWTHAT_SPEAKERS` and `SAWTHAT_VOICE`.
 
 a debug build reads `SAWTHAT_DATA`, which points it at another folder for settings and library data.
+
+### google drive and dropbox
+
+these two only work in builds that have an app id from each service. webdav and s3 need nothing. put the ids in `src-tauri/.env`, which stays out of version control, and build again:
+
+```
+SAWTHAT_GOOGLE_ID=
+SAWTHAT_GOOGLE_SECRET=
+SAWTHAT_DROPBOX_ID=
+```
+
+- **google:** in the [cloud console](https://console.cloud.google.com), turn on the google drive api, add the `drive.file` scope to the consent screen and make a client of the type desktop app. publish the consent screen, because accounts are signed out after 7 days while it is in testing
+- **dropbox:** in the [app console](https://www.dropbox.com/developers/apps), make a scoped app named `sawthat` with app folder access, turn on `files.content.write` and add the redirect uri `http://localhost:47813`. the id is the app key
 
 ### releasing an update
 

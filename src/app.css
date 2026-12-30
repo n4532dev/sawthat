@@ -82,6 +82,10 @@ button {
     background 0.2s var(--ease);
 }
 
+input::-ms-reveal {
+  display: none;
+}
+
 input::placeholder {
   color: var(--dim);
 }
@@ -153,6 +157,7 @@ input::selection {
 
 .button.solid:disabled {
   background: var(--line);
+  color: var(--dim);
 }
 
 .field {

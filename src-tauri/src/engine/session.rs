@@ -6,11 +6,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 
-use super::audio::{Mixer, TrackSpec, RATE};
+use super::audio::{Mixer, SourceKind, TrackSpec, RATE};
 use super::av::{AudioEncoder, VideoEncoder, AUDIO_FRAME};
 use super::clock::{self, SECOND};
+use super::live::{self, Destination};
 use super::sink::{self, Layout, Msg, SaveRequest, Saved};
 use super::video::{self, FrameMsg, Gpu, Stream, StreamHandle, Target};
 
@@ -26,6 +27,7 @@ pub struct VideoSpec {
     pub use_gpu: bool,
     pub bitrate: i64,
     pub cursor: bool,
+    pub fill: bool,
 }
 
 #[derive(Clone)]
@@ -33,16 +35,30 @@ pub struct AudioSpec {
     pub tracks: Vec<TrackSpec>,
     pub separate: bool,
     pub game_pid: Option<u32>,
+    pub only_game: bool,
+}
+
+impl AudioSpec {
+    fn mixer(&self, game: Option<u32>, start: i64) -> Mixer {
+        let mut tracks = self.tracks.clone();
+        if self.only_game && game.is_none() {
+            // without a game this source means the whole desktop, which viewers must not hear
+            tracks.iter_mut().for_each(|t| t.sources.retain(|s| s.kind != SourceKind::Game));
+        }
+        Mixer::new(&tracks, game, start)
+    }
 }
 
 pub enum Output {
     File { path: PathBuf, cache: PathBuf },
     Buffer { seconds: f64, spill: Option<PathBuf> },
+    Live(Vec<Arc<Destination>>),
 }
 
 enum Worker {
     File(JoinHandle<Result<Saved>>),
     Buffer(JoinHandle<Result<()>>),
+    Live(JoinHandle<()>),
 }
 
 pub struct Session {
@@ -59,6 +75,7 @@ pub struct Session {
     dropped: Arc<AtomicU64>,
     messages: Option<Sender<Msg>>,
     worker: Option<Worker>,
+    game: Sender<Option<u32>>,
 }
 
 fn encoder_names(gpu: &Gpu, codec: &str, use_gpu: bool) -> Vec<String> {
@@ -77,10 +94,10 @@ fn encoder_names(gpu: &Gpu, codec: &str, use_gpu: bool) -> Vec<String> {
     names
 }
 
-fn open_encoder(gpu: &Gpu, spec: &VideoSpec) -> Result<(VideoEncoder, String)> {
+fn open_encoder(gpu: &Gpu, spec: &VideoSpec, live: bool) -> Result<(VideoEncoder, String)> {
     let mut error = anyhow!("no encoder");
     for name in encoder_names(gpu, &spec.codec, spec.use_gpu) {
-        match VideoEncoder::open(&name, &gpu.device, spec.width, spec.height, spec.fps, spec.bitrate) {
+        match VideoEncoder::open(&name, &gpu.device, spec.width, spec.height, spec.fps, spec.bitrate, live) {
             Ok(encoder) => return Ok((encoder, name)),
             Err(e) => {
                 log::warn!("{e:#}");
@@ -96,13 +113,17 @@ impl Session {
         if video.width < 64 || video.height < 64 {
             bail!("the capture area is too small");
         }
+        let live = matches!(output, Output::Live(_));
         let gpu = video::gpu(&video.target)?;
-        let (encoder, name) = open_encoder(&gpu, &video)?;
+        let (encoder, name) = open_encoder(&gpu, &video, live)?;
 
         let mut tracks = Vec::new();
         let mut encoders = Vec::new();
-        let separate = audio.separate && audio.tracks.len() > 1;
-        if separate {
+        let separate = audio.separate && audio.tracks.len() > 1 && !live;
+        if live {
+            // platforms want sound even when there is nothing to hear
+            tracks.push("all".to_string());
+        } else if separate {
             tracks.push("all".to_string());
             tracks.extend(audio.tracks.iter().map(|t| t.name.clone()));
         } else if !audio.tracks.is_empty() {
@@ -127,6 +148,10 @@ impl Session {
                 let (tx, worker) = sink::spawn_ring(layout, seconds, spill)?;
                 (tx, Worker::Buffer(worker))
             }
+            Output::Live(destinations) => {
+                let (tx, worker) = live::spawn(layout, destinations)?;
+                (tx, Worker::Live(worker))
+            }
         };
 
         let start = clock::now() + SECOND / 20;
@@ -139,13 +164,12 @@ impl Session {
             thread::Builder::new().name("video encoder".into()).spawn(move || encode_video(encoder, incoming, messages, broken))?
         };
         let audio_end = Arc::new(AtomicI64::new(i64::MAX));
+        let (game, games) = unbounded();
         let audio_thread = if tracks.is_empty() {
             None
         } else {
-            let mixer = Mixer::new(&audio.tracks, audio.game_pid, start);
-            let count = audio.tracks.len();
             let (messages, end) = (messages.clone(), audio_end.clone());
-            Some(thread::Builder::new().name("audio encoder".into()).spawn(move || encode_audio(mixer, count, encoders, start, end, messages))?)
+            Some(thread::Builder::new().name("audio encoder".into()).spawn(move || encode_audio(audio, games, encoders, start, end, messages))?)
         };
         let stream = video::add(Stream {
             target: video.target,
@@ -153,6 +177,8 @@ impl Session {
             height: video.height,
             fps: video.fps,
             cursor: video.cursor,
+            live,
+            fill: video.fill,
             start,
             pool,
             frames,
@@ -174,7 +200,15 @@ impl Session {
             dropped,
             messages: Some(messages),
             worker: Some(worker),
+            game,
         })
+    }
+
+    pub fn retarget(&self, target: Target, game_pid: Option<u32>) {
+        if let Some(stream) = &self.stream {
+            stream.retarget(target);
+        }
+        let _ = self.game.send(game_pid);
     }
 
     pub fn seconds(&self) -> f64 {
@@ -223,6 +257,7 @@ impl Session {
         match self.worker.take() {
             Some(Worker::File(worker)) => worker.join().map_err(|_| anyhow!("the file writer crashed"))?.map(Some),
             Some(Worker::Buffer(worker)) => worker.join().map_err(|_| anyhow!("the clip buffer crashed"))?.map(|_| None),
+            Some(Worker::Live(worker)) => worker.join().map_err(|_| anyhow!("the stream crashed")).map(|_| None),
             None => Ok(None),
         }
     }
@@ -257,8 +292,11 @@ fn encode_video(mut encoder: VideoEncoder, frames: Receiver<FrameMsg>, messages:
     deliver(&mut encoder);
 }
 
-fn encode_audio(mixer: Mixer, count: usize, mut encoders: Vec<AudioEncoder>, start: i64, end: Arc<AtomicI64>, messages: Sender<Msg>) {
+fn encode_audio(audio: AudioSpec, games: Receiver<Option<u32>>, mut encoders: Vec<AudioEncoder>, start: i64, end: Arc<AtomicI64>, messages: Sender<Msg>) {
     let separate = encoders.len() > 1;
+    let mut game = audio.game_pid;
+    let mut mixer = audio.mixer(game, start);
+    let hears_game = audio.tracks.iter().flat_map(|t| &t.sources).any(|s| s.kind == SourceKind::Game);
     let mut mixed = vec![vec![0.0f32; AUDIO_FRAME * 2]; encoders.len()];
     let mut scratch = vec![0.0f32; AUDIO_FRAME * 2];
     let mut peaks = VecDeque::new();
@@ -284,8 +322,13 @@ fn encode_audio(mixer: Mixer, count: usize, mut encoders: Vec<AudioEncoder>, sta
             continue;
         }
 
+        if let Some(next) = games.try_iter().last().filter(|next| hears_game && *next != game) {
+            game = next;
+            mixer = audio.mixer(game, start);
+        }
+
         mixed[0].fill(0.0);
-        for track in 0..count {
+        for track in 0..audio.tracks.len() {
             mixer.mix_track(track, position, &mut scratch);
             for (all, one) in mixed[0].iter_mut().zip(&scratch) {
                 *all += one;

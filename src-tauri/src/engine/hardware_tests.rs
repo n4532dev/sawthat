@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::audio::{SourceKind, SourceSpec, TrackSpec};
 use super::filters::Filters;
+use super::live::{Destination, Phase};
 use super::session::{AudioSpec, Output, Session, VideoSpec};
 use super::video::{target_size, Target};
 use crate::devices;
@@ -35,7 +37,7 @@ fn track(name: &str, kind: SourceKind, id: &str) -> TrackSpec {
 }
 
 fn video(target: Target, width: u32, height: u32) -> VideoSpec {
-    VideoSpec { target, width, height, fps: 60, codec: "h264".into(), use_gpu: true, bitrate: 20_000_000, cursor: true }
+    VideoSpec { target, width, height, fps: 60, codec: "h264".into(), use_gpu: true, bitrate: 20_000_000, cursor: true, fill: false }
 }
 
 struct Player(Child);
@@ -75,13 +77,14 @@ fn records_a_window_with_app_audio_while_buffering_the_display() {
             tracks: vec![track("game", SourceKind::Game, ""), filtered, track("nothing", SourceKind::App, "not-running.exe")],
             separate: true,
             game_pid: Some(pid),
+            only_game: false,
         },
         Output::File { path: dir.join("window.mp4"), cache: dir.join("window") },
     )
     .unwrap();
     let buffer = Session::start(
         video(Target::Display(String::new()), 1280, 720),
-        AudioSpec { tracks: vec![track("game", SourceKind::Game, ""), track("desktop", SourceKind::DefaultOutput, ""), track("mic", SourceKind::DefaultInput, "")], separate: true, game_pid: Some(pid) },
+        AudioSpec { tracks: vec![track("game", SourceKind::Game, ""), track("desktop", SourceKind::DefaultOutput, ""), track("mic", SourceKind::DefaultInput, "")], separate: true, game_pid: Some(pid), only_game: false },
         Output::Buffer { seconds: 5.0, spill: Some(dir.join("spill")) },
     )
     .unwrap();
@@ -113,7 +116,7 @@ fn every_encoder_and_codec_opens() {
         spec.use_gpu = gpu;
         let session = Session::start(
             spec,
-            AudioSpec { tracks: vec![], separate: false, game_pid: None },
+            AudioSpec { tracks: vec![], separate: false, game_pid: None, only_game: false },
             Output::File { path: dir.join(format!("{name}.mp4")), cache: dir.join(&name) },
         )
         .unwrap();
@@ -121,4 +124,69 @@ fn every_encoder_and_codec_opens() {
         println!("{name}: dropped {}", session.dropped());
         session.stop().unwrap();
     }
+}
+
+fn listen(port: u16, out: &std::path::Path, seconds: &str) -> Player {
+    let ffmpeg = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/ffmpeg/bin/ffmpeg.exe");
+    let address = format!("rtmp://127.0.0.1:{port}/live/key?a=1");
+    Player(Command::new(ffmpeg).args(["-v", "error", "-y", "-listen", "1", "-i", &address, "-t", seconds, "-c", "copy"]).arg(out).spawn().unwrap())
+}
+
+#[test]
+#[ignore]
+fn streams_to_two_places_and_reconnects() {
+    let dir = out_dir();
+    let place = |id: &str, port: u16| Arc::new(Destination::new(id, id, &format!("rtmp://127.0.0.1:{port}/live"), "key?a=1").unwrap());
+    let (steady, shaky) = (place("steady", 19351), place("shaky", 19352));
+    let mut first = listen(19351, &dir.join("steady.flv"), "60");
+    std::thread::sleep(Duration::from_millis(700));
+
+    let mut spec = video(Target::Nothing, 720, 1280);
+    spec.bitrate = 6_000_000;
+    spec.fill = true;
+    let session = Session::start(
+        spec,
+        AudioSpec { tracks: vec![track("game", SourceKind::Game, "")], separate: true, game_pid: None, only_game: false },
+        Output::Live(vec![steady.clone(), shaky.clone()]),
+    )
+    .unwrap();
+    assert_eq!(session.tracks.len(), 1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(steady.health().phase, Phase::Live);
+    assert_ne!(shaky.health().phase, Phase::Live);
+
+    session.retarget(Target::Display(String::new()), None);
+    let mut second = listen(19352, &dir.join("shaky.flv"), "60");
+    std::thread::sleep(Duration::from_secs(20));
+    println!("steady {:?}, shaky {:?}", steady.health(), shaky.health());
+    assert_eq!(steady.health().phase, Phase::Live);
+    assert_eq!(shaky.health().phase, Phase::Live);
+    assert_eq!(session.dropped(), 0);
+
+    session.stop().unwrap();
+    first.0.wait().unwrap();
+    second.0.wait().unwrap();
+}
+
+#[test]
+#[ignore]
+fn a_stream_outlives_its_game() {
+    let dir = out_dir();
+    let place = Arc::new(Destination::new("a", "a", "rtmp://127.0.0.1:19353/live", "key?a=1").unwrap());
+    let mut listener = listen(19353, &dir.join("game.flv"), "60");
+    let (player, hwnd, pid) = play(&std::env::var("SAWTHAT_SYNC_VIDEO").unwrap());
+    let session = Session::start(
+        video(Target::Nothing, 1280, 720),
+        AudioSpec { tracks: vec![track("game", SourceKind::Game, "")], separate: false, game_pid: None, only_game: true },
+        Output::Live(vec![place.clone()]),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    session.retarget(Target::Window(hwnd), Some(pid));
+    std::thread::sleep(Duration::from_secs(4));
+    drop(player);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(place.health().phase, Phase::Live);
+    session.stop().unwrap();
+    listener.0.wait().unwrap();
 }

@@ -11,6 +11,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::devices;
+use crate::engine::live::{Destination, Health, Phase};
 use crate::engine::session::{AudioSpec, Output, Session, VideoSpec};
 use crate::engine::video::{target_size, Target};
 use crate::games::{Detector, Game};
@@ -20,6 +21,8 @@ use crate::media;
 use crate::overlay;
 use crate::settings::{Area, Audio, AutoStart, Capture, Keep, Settings};
 use crate::sounds::{self, Sound};
+use crate::uploads::Uploads;
+use crate::vault::{self, Vault};
 
 const DESKTOP: &str = "desktop";
 const SHORTEST: f64 = 3.0;
@@ -28,6 +31,14 @@ pub enum Event {
     Action(Action),
     SettingsChanged,
     Quit(Sender<()>),
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Outlet {
+    id: String,
+    name: String,
+    #[serde(flatten)]
+    health: Health,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize)]
@@ -41,6 +52,9 @@ pub struct Status {
     pub clipping: bool,
     pub clipping_enabled: bool,
     pub clip_length: u32,
+    pub streaming: bool,
+    pub streaming_since: i64,
+    pub outlets: Vec<Outlet>,
     pub saving: u32,
     pub error: Option<String>,
 }
@@ -54,6 +68,8 @@ pub struct Shared {
     pub status: Mutex<Status>,
     pub writing: Mutex<Vec<PathBuf>>,
     pub game: Mutex<Option<Game>>,
+    pub vault: Vault,
+    pub uploads: Uploads,
 }
 
 impl Shared {
@@ -70,7 +86,7 @@ impl Shared {
         });
     }
 
-    fn notify(&self, title: &str, detail: &str, sound: Option<Sound>) {
+    pub fn notify(&self, title: &str, detail: &str, sound: Option<Sound>) {
         let general = self.settings.lock().general.clone();
         if general.notifications {
             overlay::show(title, detail);
@@ -92,6 +108,16 @@ struct Active {
     id: String,
     started: i64,
     source: (u32, u32),
+}
+
+struct Broadcast {
+    session: Session,
+    destinations: Vec<Arc<Destination>>,
+    phases: Vec<Phase>,
+    capture: Capture,
+    target: Target,
+    game_pid: Option<u32>,
+    started: i64,
 }
 
 struct Feature {
@@ -120,6 +146,7 @@ struct Controller {
     stable_since: Instant,
     recording: Feature,
     clipping: Feature,
+    broadcast: Option<Broadcast>,
     changed_at: Option<Instant>,
 }
 
@@ -134,6 +161,7 @@ pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
         stable_since: now,
         recording: Feature::new(Kind::Recording),
         clipping: Feature::new(Kind::Clip),
+        broadcast: None,
         changed_at: None,
     };
     loop {
@@ -141,6 +169,7 @@ pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
             Ok(Event::Action(action)) => c.act(action),
             Ok(Event::SettingsChanged) => c.changed_at = Some(Instant::now()),
             Ok(Event::Quit(done)) => {
+                c.stop_stream(true);
                 c.stop(Kind::Recording, true);
                 c.stop(Kind::Clip, true);
                 let _ = done.send(());
@@ -151,6 +180,7 @@ pub fn run(shared: Arc<Shared>, events: Receiver<Event>) {
         }
         c.follow_game();
         c.update();
+        c.follow_stream();
         c.publish();
     }
 }
@@ -175,6 +205,107 @@ impl Controller {
             }
             Action::StartStopRecording => self.start_or_stop_recording(),
             Action::SaveClip => self.save_clip(),
+            Action::StartStopStream => self.start_or_stop_stream(),
+        }
+    }
+
+    fn start_or_stop_stream(&mut self) {
+        if self.broadcast.is_some() {
+            self.stop_stream(false);
+            self.shared.notify("stream ended", "", Some(Sound::Off));
+            return;
+        }
+        let settings = self.shared.settings.lock().clone();
+        if let Err(e) = self.start_stream(&settings) {
+            log::error!("could not go live: {e:#}");
+            self.shared.notify("could not go live", &e.to_string(), None);
+            self.shared.status.lock().error = Some(format!("could not go live: {e}"));
+        }
+    }
+
+    fn start_stream(&mut self, settings: &Settings) -> Result<()> {
+        let streaming = &settings.streaming;
+        let destinations = streaming
+            .channels
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| {
+                let key = self.shared.vault.get(&vault::stream_key(&c.id)).ok_or_else(|| anyhow!("{} has no stream key", c.name))?;
+                Destination::new(&c.id, &c.name, &c.server, &key).map(Arc::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if destinations.is_empty() {
+            return Err(anyhow!("turn on a platform in settings first"));
+        }
+
+        let capture = streaming.capture.clone();
+        let game = self.game.as_ref();
+        let (target, game_pid) = (live_target(&capture, game), game.map(|g| g.pid));
+        let wide = (capture.height * 16 / 9 + 1) & !1;
+        let (width, height) = if streaming.tall { (capture.height, wide) } else { (wide, capture.height) };
+        let video = VideoSpec {
+            target: target.clone(),
+            width,
+            height,
+            fps: capture.fps,
+            codec: capture.codec.clone(),
+            use_gpu: capture.use_gpu,
+            bitrate: capture.bitrate as i64 * 1_000_000,
+            cursor: capture.cursor,
+            fill: streaming.tall,
+        };
+        let sound = AudioSpec { tracks: streaming.audio.tracks.clone(), separate: false, game_pid, only_game: capture.area == Area::Game };
+        let session = Session::start(video, sound, Output::Live(destinations.clone()))?;
+        self.broadcast = Some(Broadcast {
+            session,
+            phases: vec![Phase::Connecting; destinations.len()],
+            destinations,
+            capture,
+            target,
+            game_pid,
+            started: chrono::Local::now().timestamp_millis(),
+        });
+        self.shared.status.lock().error = None;
+        Ok(())
+    }
+
+    fn stop_stream(&mut self, wait: bool) {
+        let Some(broadcast) = self.broadcast.take() else { return };
+        let worker = thread::spawn(move || {
+            if let Err(e) = broadcast.session.stop() {
+                log::error!("the stream did not end cleanly: {e:#}");
+            }
+        });
+        if wait {
+            let _ = worker.join();
+        }
+    }
+
+    fn follow_stream(&mut self) {
+        let Some(broadcast) = &mut self.broadcast else { return };
+        if broadcast.session.is_broken() {
+            self.stop_stream(true);
+            self.start_or_stop_stream();
+            return;
+        }
+        let target = live_target(&broadcast.capture, self.game.as_ref());
+        let game_pid = self.game.as_ref().map(|g| g.pid);
+        if target != broadcast.target || game_pid != broadcast.game_pid {
+            broadcast.session.retarget(target.clone(), game_pid);
+            broadcast.target = target;
+            broadcast.game_pid = game_pid;
+        }
+        for (destination, before) in broadcast.destinations.iter().zip(&mut broadcast.phases) {
+            let health = destination.health();
+            if health.phase == *before {
+                continue;
+            }
+            *before = health.phase;
+            match health.phase {
+                Phase::Live => self.shared.notify("live", &destination.name, Some(Sound::On)),
+                Phase::Retrying => self.shared.notify(&format!("{} is not live", destination.name), health.error.as_deref().unwrap_or_default(), None),
+                Phase::Connecting => {}
+            }
         }
     }
 
@@ -356,8 +487,9 @@ impl Controller {
             use_gpu: capture.use_gpu,
             bitrate: capture.bitrate as i64 * 1_000_000,
             cursor: capture.cursor,
+            fill: false,
         };
-        let sound = AudioSpec { tracks: audio.tracks.clone(), separate: audio.separate, game_pid: game.as_ref().map(|g| g.pid) };
+        let sound = AudioSpec { tracks: audio.tracks.clone(), separate: audio.separate, game_pid: game.as_ref().map(|g| g.pid), only_game: false };
 
         let id = library::new_id();
         let name = game.as_ref().map_or(DESKTOP, |g| g.name.as_str());
@@ -408,6 +540,7 @@ impl Controller {
                 Ok(Some(item)) => {
                     shared.notify("recording saved", &format!("{} {}", item.game, clock_text(item.duration)), Some(Sound::Off));
                     shared.library_changed();
+                    shared.uploads.add_automatic(&shared, &item, false);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -447,6 +580,7 @@ impl Controller {
             favorite: false,
             tracks: active.session.tracks.clone(),
             edit: None,
+            uploads: Default::default(),
         };
         let save = active.session.clip_saver();
         let shared = self.shared.clone();
@@ -466,8 +600,9 @@ impl Controller {
                 log::error!("clip: {e:#}");
             }
             if item.duration > 0.0 {
-                shared.library.add(item);
+                shared.library.add(item.clone());
                 shared.library_changed();
+                shared.uploads.add_automatic(&shared, &item, false);
             } else if let Err(e) = result {
                 shared.notify("clip was not saved", &e.to_string(), None);
             }
@@ -486,6 +621,9 @@ impl Controller {
             clipping: self.clipping.active.is_some(),
             clipping_enabled: settings.clipping.enabled,
             clip_length: settings.clipping.length,
+            streaming: self.broadcast.is_some(),
+            streaming_since: self.broadcast.as_ref().map_or(0, |b| b.started),
+            outlets: self.broadcast.iter().flat_map(|b| &b.destinations).map(|d| Outlet { id: d.id.clone(), name: d.name.clone(), health: d.health() }).collect(),
             saving: status.saving,
             error: status.error.clone(),
         };
@@ -538,10 +676,19 @@ fn finish_recording(shared: &Shared, active: Active) -> Result<Option<Item>> {
         favorite: false,
         tracks,
         edit: None,
+        uploads: Default::default(),
     };
     shared.library.add(item.clone());
     done();
     Ok(Some(item))
+}
+
+fn live_target(capture: &Capture, game: Option<&Game>) -> Target {
+    match (capture.area, game) {
+        (Area::Display, _) => Target::Display(capture.display.clone()),
+        (Area::Game, Some(game)) => Target::Window(game.hwnd),
+        (Area::Game, None) => Target::Nothing,
+    }
 }
 
 fn output_size((w, h): (u32, u32), height: u32) -> (u32, u32) {

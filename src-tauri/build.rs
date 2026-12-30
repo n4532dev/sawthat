@@ -17,6 +17,13 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
 
+    println!("cargo:rerun-if-changed=.env");
+    for line in fs::read_to_string(root.join(".env")).unwrap_or_default().lines() {
+        if let Some((name, value)) = line.split_once('=').filter(|(name, value)| name.starts_with("SAWTHAT_") && !value.trim().is_empty()) {
+            println!("cargo:rustc-env={}={}", name.trim(), value.trim());
+        }
+    }
+
     let target = PathBuf::from(env::var("OUT_DIR").unwrap()).ancestors().nth(3).unwrap().to_path_buf();
     for entry in fs::read_dir(ffmpeg.join("bin")).expect("vendor/ffmpeg/bin is missing, see readme").flatten() {
         let to = target.join(entry.file_name());

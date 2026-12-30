@@ -36,6 +36,7 @@ use crate::devices;
 pub enum Target {
     Display(String),
     Window(isize),
+    Nothing,
 }
 
 #[derive(Clone)]
@@ -51,6 +52,7 @@ impl Gpu {
         let wanted = match target {
             Target::Display(name) => Some(name.clone()),
             Target::Window(hwnd) => unsafe { devices::monitor_name(MonitorFromWindow(HWND(*hwnd as _), MONITOR_DEFAULTTONEAREST)) }.map(|(n, _)| n),
+            Target::Nothing => None,
         };
         let outputs = devices::outputs()?;
         let (adapter, _, _) = outputs
@@ -113,6 +115,8 @@ pub struct Stream {
     pub height: u32,
     pub fps: u32,
     pub cursor: bool,
+    pub live: bool,
+    pub fill: bool,
     pub start: i64,
     pub pool: FramePool,
     pub frames: Sender<FrameMsg>,
@@ -122,6 +126,7 @@ pub struct Stream {
 enum Command {
     Gpu(Target, Sender<Result<Gpu>>),
     Add(u64, Stream),
+    Retarget(u64, Target),
     Remove(u64, Sender<()>),
 }
 
@@ -149,6 +154,12 @@ pub fn add(stream: Stream) -> StreamHandle {
     StreamHandle(id)
 }
 
+impl StreamHandle {
+    pub fn retarget(&self, target: Target) {
+        let _ = commands().send(Command::Retarget(self.0, target));
+    }
+}
+
 impl Drop for StreamHandle {
     fn drop(&mut self) {
         let (tx, rx) = bounded(1);
@@ -166,6 +177,7 @@ pub fn target_size(target: &Target) -> Option<(u32, u32)> {
             unsafe { GetClientRect(HWND(*hwnd as _), &mut rect).ok()? };
             (rect.right > 0 && rect.bottom > 0).then_some((rect.right as u32, rect.bottom as u32))
         }
+        Target::Nothing => None,
     }
 }
 
@@ -235,6 +247,14 @@ fn run(rx: Receiver<Command>) {
                 streams.insert(id, Active { stream, key: None, resolved: 0, foreground: 0, last_pts: -1, sent_pts: -1, scaler: None });
                 continue;
             }
+            Some(Command::Retarget(id, target)) => {
+                if let Some(active) = streams.get_mut(&id) {
+                    active.stream.target = target;
+                    active.key = None;
+                    active.resolved = 0;
+                }
+                continue;
+            }
             Some(Command::Remove(id, reply)) => {
                 streams.remove(&id);
                 idle_since = clock::now();
@@ -280,10 +300,14 @@ fn tick(gpu: &Gpu, streams: &mut HashMap<u64, Active>, sources: &mut HashMap<Sou
         if let Target::Window(raw) = active.stream.target {
             let hwnd = HWND(raw as _);
             if !devices::window_exists(raw) {
-                active.last_pts = pts;
-                continue;
-            }
-            if unsafe { IsIconic(hwnd) }.as_bool() {
+                if active.stream.live {
+                    active.stream.target = Target::Nothing;
+                    active.key = None;
+                } else {
+                    active.last_pts = pts;
+                    continue;
+                }
+            } else if unsafe { IsIconic(hwnd) }.as_bool() {
                 active.key = Some(SourceKey::Window(raw));
                 active.resolved = 0;
             }
@@ -320,17 +344,18 @@ fn submit(gpu: &Gpu, active: &mut Active, source: Option<&mut Source>, pts: i64)
     let fps = stream.fps as i64;
     let image = source.and_then(|s| s.image(gpu, stream.cursor));
     let first = active.sent_pts < 0;
-    if image.is_none() && pts - active.sent_pts < if first { fps * 2 } else { fps / 2 } {
+    if image.is_none() && !stream.live && pts - active.sent_pts < if first { fps * 2 } else { fps / 2 } {
         return Ok(());
     }
     let pts = if first { 0 } else { pts };
     let (frame, texture, index) = stream.pool.get().context("no free gpu frame")?;
     if active.scaler.is_none() {
-        active.scaler = Some(Scaler::new(gpu, stream.width, stream.height)?);
+        active.scaler = Some(Scaler::new(gpu, stream.width, stream.height, stream.fill)?);
     }
     let scaler = active.scaler.as_mut().unwrap();
     scaler.convert(gpu, image.as_ref().map(|(t, w, h)| (t, *w, *h)), &texture, index)?;
-    let key = first || pts / fps != active.sent_pts / fps;
+    let group = if stream.live { fps * 2 } else { fps };
+    let key = first || pts / group != active.sent_pts / group;
     stream.frames.try_send(FrameMsg { frame, pts, key }).map_err(|_| anyhow!("the encoder is behind"))?;
     active.sent_pts = pts;
     Ok(())
@@ -358,6 +383,7 @@ fn resolve(gpu: &Gpu, target: &Target, sources: &HashMap<SourceKey, Source>) -> 
             }
             Some(SourceKey::Window(*raw))
         },
+        Target::Nothing => None,
     }
 }
 
@@ -631,13 +657,14 @@ struct Scaler {
     context: ID3D11VideoContext1,
     width: u32,
     height: u32,
+    fill: bool,
     processor: Option<(u32, u32, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
     blank: Option<ID3D11Texture2D>,
 }
 
 impl Scaler {
-    fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
-        Ok(Self { video: gpu.device.cast()?, context: gpu.context.cast()?, width, height, processor: None, blank: None })
+    fn new(gpu: &Gpu, width: u32, height: u32, fill: bool) -> Result<Self> {
+        Ok(Self { video: gpu.device.cast()?, context: gpu.context.cast()?, width, height, fill, processor: None, blank: None })
     }
 
     fn convert(&mut self, gpu: &Gpu, image: Option<(&ID3D11Texture2D, u32, u32)>, output: &ID3D11Texture2D, slice: u32) -> Result<()> {
@@ -657,7 +684,8 @@ impl Scaler {
         }
         let (_, _, enumerator, processor) = self.processor.as_ref().unwrap();
 
-        let source = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        let whole = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        let source = if self.fill { middle(whole, self.width, self.height) } else { whole };
         let target = fit(source, self.width, self.height);
 
         unsafe {
@@ -733,6 +761,14 @@ fn fit(source: RECT, width: u32, height: u32) -> RECT {
     RECT { left, top, right: left + w, bottom: top + h }
 }
 
+fn middle(source: RECT, width: u32, height: u32) -> RECT {
+    let (sw, sh) = (source.right, source.bottom);
+    let w = (sh as i64 * width as i64 / height as i64).min(sw as i64) as i32 & !1;
+    let h = (sw as i64 * height as i64 / width as i64).min(sh as i64) as i32 & !1;
+    let (left, top) = ((sw - w) / 2, (sh - h) / 2);
+    RECT { left, top, right: left + w, bottom: top + h }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,5 +779,13 @@ mod tests {
         assert_eq!(fit(full(2560, 1440), 1920, 1080), full(1920, 1080));
         assert_eq!(fit(full(1280, 1024), 1920, 1080), RECT { left: 285, top: 0, right: 1635, bottom: 1080 });
         assert_eq!(fit(full(1366, 768), 1280, 720), full(1280, 720));
+    }
+
+    #[test]
+    fn a_tall_picture_is_cut_from_the_middle() {
+        let full = |w, h| RECT { left: 0, top: 0, right: w, bottom: h };
+        assert_eq!(middle(full(1920, 1080), 1080, 1920), RECT { left: 657, top: 0, right: 1263, bottom: 1080 });
+        assert_eq!(middle(full(1080, 1920), 1920, 1080), RECT { left: 0, top: 657, right: 1080, bottom: 1263 });
+        assert_eq!(middle(full(1920, 1080), 1280, 720), full(1920, 1080));
     }
 }

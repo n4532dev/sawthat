@@ -11,7 +11,7 @@
   import Filters from './Filters.svelte'
   import Row from './Row.svelte'
 
-  let { audio = $bindable(), other, otherName }: { audio: Audio; other: Audio; otherName: string } = $props()
+  let { audio = $bindable(), other, otherName, mixed = false }: { audio: Audio; other: Audio; otherName: string; mixed?: boolean } = $props()
 
   let devices = $state<Devices>({ outputs: [], inputs: [], apps: [] })
   let levels = $state<Level[][]>([])
@@ -66,7 +66,7 @@
 
   function copyOther() {
     audio.tracks = $state.snapshot(other.tracks) as Audio['tracks']
-    audio.separate = other.separate
+    audio.separate = other.separate && !mixed
     opened = ''
     saveSettings()
   }
@@ -108,11 +108,13 @@
     <button class="link" onclick={copyOther}>copy from {otherName}</button>
   </span>
 </h2>
-<div class="panel">
-  <Row label="separate tracks" hint={audio.separate ? 'each track is saved on its own, plus one with everything' : 'everything is mixed into one track'}>
-    <Toggle label="separate tracks" bind:checked={audio.separate} onchange={saveSettings} />
-  </Row>
-</div>
+{#if !mixed}
+  <div class="panel">
+    <Row label="separate tracks" hint={audio.separate ? 'each track is saved on its own, plus one with everything' : 'everything is mixed into one track'}>
+      <Toggle label="separate tracks" bind:checked={audio.separate} onchange={saveSettings} />
+    </Row>
+  </div>
+{/if}
 
 {#each audio.tracks as track, t}
   <div class="track panel">

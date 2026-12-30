@@ -6,6 +6,7 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/opt.h>
+#include <libavutil/time.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -29,7 +30,13 @@ typedef struct ZyParams {
 typedef struct ZyMux {
     AVFormatContext *fmt;
     AVRational *tb;
+    const volatile uint8_t *stop;
+    int64_t deadline;
 } ZyMux;
+
+#define LIVE_CONNECT_TIME 15000000
+#define LIVE_WRITE_TIME 10000000
+#define LIVE_CLOSE_TIME 2000000
 
 static AVBufferRef *wrap_device(ID3D11Device *device) {
     AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
@@ -63,7 +70,7 @@ void zy_video_close(ZyVideo *v) {
     av_free(v);
 }
 
-ZyVideo *zy_video_open(const char *name, ID3D11Device *device, int width, int height, int fps, int64_t bitrate) {
+ZyVideo *zy_video_open(const char *name, ID3D11Device *device, int width, int height, int fps, int64_t bitrate, int live) {
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec) return NULL;
     ZyVideo *v = av_mallocz(sizeof(*v));
@@ -86,8 +93,8 @@ ZyVideo *zy_video_open(const char *name, ID3D11Device *device, int width, int he
     c->gop_size = fps * 2;
     c->max_b_frames = 0;
     c->bit_rate = bitrate;
-    c->rc_max_rate = bitrate * 3 / 2;
-    c->rc_buffer_size = (int)FFMIN(bitrate * 2, INT_MAX);
+    c->rc_max_rate = live ? bitrate : bitrate * 3 / 2;
+    c->rc_buffer_size = (int)FFMIN(live ? bitrate : bitrate * 2, INT_MAX);
     c->color_range = AVCOL_RANGE_MPEG;
     c->colorspace = AVCOL_SPC_BT709;
     c->color_primaries = AVCOL_PRI_BT709;
@@ -104,18 +111,20 @@ ZyVideo *zy_video_open(const char *name, ID3D11Device *device, int width, int he
     if (nvenc) {
         av_opt_set(c->priv_data, "preset", "p4", 0);
         av_opt_set(c->priv_data, "tune", "hq", 0);
-        av_opt_set(c->priv_data, "rc", "vbr", 0);
+        av_opt_set(c->priv_data, "rc", live ? "cbr" : "vbr", 0);
         av_opt_set(c->priv_data, "forced-idr", "1", 0);
         av_opt_set(c->priv_data, "spatial-aq", "1", 0);
         av_opt_set(c->priv_data, "delay", "4", 0);
     } else if (amf) {
         av_opt_set(c->priv_data, "usage", "transcoding", 0);
         av_opt_set(c->priv_data, "quality", "balanced", 0);
-        av_opt_set(c->priv_data, "rc", "vbr_peak", 0);
+        av_opt_set(c->priv_data, "rc", live ? "cbr" : "vbr_peak", 0);
         av_opt_set(c->priv_data, "forced_idr", "1", 0);
     } else if (qsv) {
         av_opt_set(c->priv_data, "preset", "faster", 0);
         av_opt_set(c->priv_data, "forced_idr", "1", 0);
+    } else if (strstr(name, "_mf")) {
+        if (live) av_opt_set(c->priv_data, "rate_control", "cbr", 0);
     } else {
         av_opt_set(c->priv_data, "preset", "veryfast", 0);
         av_opt_set(c->priv_data, "forced-idr", "1", 0);
@@ -314,7 +323,52 @@ fail:
     return NULL;
 }
 
+static int live_interrupted(void *opaque) {
+    ZyMux *m = opaque;
+    return *m->stop || av_gettime_relative() > m->deadline;
+}
+
+ZyMux *zy_live_open(const char *server, const char *app, const char *key, const ZyParams *const *params, int count, const volatile uint8_t *stop, int *error) {
+    ZyMux *m = av_mallocz(sizeof(*m));
+    m->tb = av_calloc(count, sizeof(*m->tb));
+    m->stop = stop;
+    m->deadline = av_gettime_relative() + LIVE_CONNECT_TIME;
+    AVDictionary *opts = NULL;
+    int err = avformat_alloc_output_context2(&m->fmt, NULL, "flv", server);
+    if (err < 0) goto fail;
+    m->fmt->interrupt_callback = (AVIOInterruptCB){live_interrupted, m};
+    for (int i = 0; i < count; i++) {
+        AVStream *st = avformat_new_stream(m->fmt, NULL);
+        avcodec_parameters_copy(st->codecpar, params[i]->par);
+        st->codecpar->codec_tag = 0;
+        st->time_base = m->tb[i] = params[i]->tb;
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) st->avg_frame_rate = av_inv_q(params[i]->tb);
+    }
+    // app and key are passed separately because ffmpeg guesses wrong for some addresses
+    av_dict_set(&opts, "rtmp_app", app, 0);
+    av_dict_set(&opts, "rtmp_playpath", key, 0);
+    av_dict_set(&opts, "tls_verify", "1", 0);
+    err = avio_open2(&m->fmt->pb, server, AVIO_FLAG_WRITE, &m->fmt->interrupt_callback, &opts);
+    av_dict_free(&opts);
+    if (err < 0) goto fail;
+    m->fmt->flags |= AVFMT_FLAG_FLUSH_PACKETS;
+    av_dict_set(&opts, "flvflags", "no_duration_filesize", 0);
+    err = avformat_write_header(m->fmt, &opts);
+    av_dict_free(&opts);
+    if (err < 0) goto fail;
+    return m;
+fail:
+    *error = err;
+    mux_free(m, 0);
+    return NULL;
+}
+
+void zy_error_text(int error, char *text, int size) {
+    av_strerror(error, text, size);
+}
+
 int zy_mux_write(ZyMux *m, int stream, const uint8_t *data, int size, int64_t pts, int64_t duration, int key) {
+    if (m->stop) m->deadline = av_gettime_relative() + LIVE_WRITE_TIME;
     AVPacket *pkt = av_packet_alloc();
     int err = av_new_packet(pkt, size);
     if (err >= 0) {
@@ -331,6 +385,12 @@ int zy_mux_write(ZyMux *m, int stream, const uint8_t *data, int size, int64_t pt
 }
 
 int zy_mux_close(ZyMux *m) {
+    static const uint8_t go_on = 0;
+    if (m->stop) {
+        // the platform only ends the stream right away when it gets a proper goodbye
+        m->stop = &go_on;
+        m->deadline = av_gettime_relative() + LIVE_CLOSE_TIME;
+    }
     return mux_free(m, av_write_trailer(m->fmt));
 }
 

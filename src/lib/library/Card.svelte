@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { api, fileUrl, stripFrames, type Item } from '../api'
+  import { api, fileUrl, stripFrames, type Item, type Service } from '../api'
   import { bytes, clock, timeOfDay } from '../format'
-  import { attempt } from '../state.svelte'
+  import { app, attempt, upload, uploadTarget } from '../state.svelte'
+  import { serviceName } from '../services'
   import Icon from '../ui/Icon.svelte'
   import { tooltip } from '../ui/tooltip'
 
@@ -19,6 +20,9 @@
 
   let scrub = $state<number | null>(null)
   let broken = $state(false)
+  const target = $derived(uploadTarget())
+  const job = $derived(app.uploads.find((u) => u.item === item.id && u.state !== 'failed'))
+  const places = $derived(Object.keys(item.uploads ?? {}).map((s) => serviceName[s as Service]))
   const frame = $derived(scrub === null ? 0 : Math.min(stripFrames - 1, Math.floor(scrub * stripFrames)))
 
   function hover(e: PointerEvent) {
@@ -64,6 +68,9 @@
     <button class={['star', { on: item.favorite }]} {@attach tooltip(item.favorite ? 'remove favorite' : 'favorite')} onclick={() => attempt(api.updateItem(item.id, { favorite: !item.favorite }))}>
       <Icon name="star" filled={item.favorite} />
     </button>
+    {#if target && !job}
+      <button class="star upload" {@attach tooltip(`upload to ${serviceName[target]}`)} onclick={() => upload([item.id])}><Icon name="upload" /></button>
+    {/if}
   </div>
   {#if renaming}
     <input class="title" value={item.title} {@attach rename} spellcheck="false" />
@@ -75,6 +82,11 @@
     <span>{timeOfDay(item.created)}</span>
     <span>{Math.min(item.width, item.height)}p{item.fps}</span>
     <span>{bytes(item.size)}</span>
+    {#if job}
+      <span class="shimmer">{job.state === 'uploading' ? `${Math.round(job.progress * 100)}%` : 'queued'}</span>
+    {:else if places.length}
+      <span class="uploaded" {@attach tooltip(`uploaded to ${places.join(', ')}`)}><Icon name="upload" size={12} /></span>
+    {/if}
   </div>
 </article>
 
@@ -181,6 +193,16 @@
   }
 
   .star.on {
+    color: var(--accent);
+  }
+
+  .upload {
+    right: 40px;
+  }
+
+  .uploaded {
+    display: flex;
+    align-items: center;
     color: var(--accent);
   }
 

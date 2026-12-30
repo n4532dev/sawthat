@@ -16,6 +16,7 @@ pub enum Action {
     StartStopRecording,
     ToggleClipping,
     SaveClip,
+    StartStopStream,
 }
 
 struct Binding {

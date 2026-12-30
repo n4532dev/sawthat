@@ -4,7 +4,7 @@ export type AutoStart = 'off' | 'gameLaunch' | 'gameDetected' | 'sawthatLaunch'
 export type Keep = 'full' | 'firstHalf' | 'secondHalf'
 export type Sound = 'saved' | 'on' | 'off'
 export type ShortcutPlace = 'programs' | 'desktop'
-export type Link = 'github' | 'website' | 'discord'
+export type Link = 'github' | 'website'
 export type SourceKind = 'game' | 'defaultOutput' | 'defaultInput' | 'output' | 'input' | 'app'
 
 export interface Filters {
@@ -65,6 +65,44 @@ export interface GameRule {
   blacklisted: boolean
 }
 
+export type Platform = 'twitch' | 'youtube' | 'kick' | 'tiktok' | 'facebook' | 'instagram' | 'x' | 'rumble' | 'custom'
+
+export interface Channel {
+  id: string
+  platform: Platform
+  name: string
+  server: string
+  enabled: boolean
+}
+
+export type Service = 'google' | 'dropbox' | 'webdav' | 's3'
+
+export interface Account {
+  service: Service
+  connected: boolean
+  available: boolean
+  detail: string
+}
+
+export interface Upload {
+  id: string
+  item: string
+  title: string
+  service: Service
+  state: 'waiting' | 'uploading' | 'failed'
+  progress: number
+  error: string | null
+}
+
+export interface Outlet {
+  id: string
+  name: string
+  phase: 'connecting' | 'live' | 'retrying'
+  error: string | null
+  kbps: number
+  dropped: number
+}
+
 export interface Settings {
   general: {
     folder: string
@@ -95,6 +133,21 @@ export interface Settings {
     toggleKey: string
     saveKey: string
   }
+  streaming: {
+    channels: Channel[]
+    tall: boolean
+    capture: Capture
+    audio: Audio
+    startKey: string
+  }
+  uploading: {
+    to: Service | null
+    clips: boolean
+    recordings: boolean
+    exports: boolean
+    deleteAfter: boolean
+    waitForGame: boolean
+  }
   games: Record<string, GameRule>
 }
 
@@ -107,6 +160,9 @@ export interface Status {
   clipping: boolean
   clippingEnabled: boolean
   clipLength: number
+  streaming: boolean
+  streamingSince: number
+  outlets: Outlet[]
   saving: number
   error: string | null
 }
@@ -126,6 +182,7 @@ export interface Item {
   favorite: boolean
   tracks: string[]
   edit?: Edit
+  uploads?: Partial<Record<Service, string>>
   thumb: string
   strip: string
 }
@@ -276,6 +333,7 @@ export const api = {
   updateItem: (id: string, change: { title?: string; favorite?: boolean; edit?: Edit | false }) => invoke('update_item', { id, change }),
   deleteItems: (ids: string[]) => invoke('delete_items', { ids }),
   openEditor: (id: string) => invoke<EditorTrack[]>('open_editor', { id }),
+  closeEditor: () => invoke('close_editor'),
   importImage: (id: string, path: string) => invoke<string>('import_image', { id, path }),
   exportVideo: (request: ExportRequest) => invoke<string>('export_video', { export: request }),
   cancelExport: (job: string) => invoke('cancel_export', { job }),
@@ -301,6 +359,19 @@ export const api = {
   playSound: (sound: Sound, general: Settings['general']) => invoke('play_sound', { sound, general }),
   toggleRecording: () => invoke('toggle_recording'),
   saveClip: () => invoke('save_clip'),
+  toggleStream: () => invoke('toggle_stream'),
+  streamKeys: () => invoke<string[]>('list_stream_keys'),
+  setStreamKey: (id: string, key: string) => invoke('set_stream_key', { id, key }),
+  openStreamPage: (platform: Platform) => invoke('open_stream_page', { platform }),
+  uploads: () => invoke<Upload[]>('get_uploads'),
+  accounts: () => invoke<Account[]>('list_accounts'),
+  connect: (service: Service, details: Record<string, string>) => invoke('connect_account', { service, details }),
+  cancelConnect: () => invoke('cancel_connect'),
+  disconnect: (service: Service) => invoke('disconnect_account', { service }),
+  upload: (ids: string[], service: Service, deleteAfter: boolean) => invoke('upload_items', { ids, service, delete: deleteAfter }),
+  retryUpload: (job: string) => invoke('retry_upload', { job }),
+  cancelUpload: (job: string) => invoke('cancel_upload', { job }),
+  openUpload: (id: string, service: Service) => invoke('open_upload', { id, service }),
   openWindow: () => invoke('open_main'),
   quit: () => invoke('quit_app'),
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::audio::{SourceKind, SourceSpec, TrackSpec};
 use crate::sounds::Sound;
+use crate::uploads::Service;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +128,69 @@ impl Default for Clipping {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Platform {
+    Twitch,
+    Youtube,
+    Kick,
+    Tiktok,
+    Facebook,
+    Instagram,
+    X,
+    Rumble,
+    Custom,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Channel {
+    pub id: String,
+    pub platform: Platform,
+    pub name: String,
+    pub server: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Streaming {
+    pub channels: Vec<Channel>,
+    pub tall: bool,
+    pub capture: Capture,
+    pub audio: Audio,
+    pub start_key: String,
+}
+
+impl Default for Streaming {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            tall: false,
+            capture: Capture { height: 1080, bitrate: 6, ..Default::default() },
+            audio: Audio { separate: false, ..Default::default() },
+            start_key: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Uploading {
+    pub to: Option<Service>,
+    pub clips: bool,
+    pub recordings: bool,
+    pub exports: bool,
+    pub delete_after: bool,
+    pub wait_for_game: bool,
+}
+
+impl Default for Uploading {
+    fn default() -> Self {
+        Self { to: None, clips: false, recordings: false, exports: false, delete_after: false, wait_for_game: true }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GameRule {
@@ -196,6 +260,8 @@ pub struct Settings {
     pub general: General,
     pub recording: Recording,
     pub clipping: Clipping,
+    pub streaming: Streaming,
+    pub uploading: Uploading,
     pub games: BTreeMap<String, GameRule>,
 }
 
@@ -223,7 +289,18 @@ impl Settings {
             self.clipping.auto_start = AutoStart::GameDetected;
         }
         self.general.sound_volume = self.general.sound_volume.clamp(0.0, 1.0);
-        for (capture, audio) in [(&mut self.recording.capture, &mut self.recording.audio), (&mut self.clipping.capture, &mut self.clipping.audio)] {
+        self.streaming.channels.truncate(10);
+        self.streaming.audio.separate = false;
+        let live = &mut self.streaming.capture;
+        live.codec = "h264".into();
+        live.height = if live.height == 0 { 1080 } else { live.height.clamp(360, 1440) };
+        live.fps = live.fps.min(60);
+        live.bitrate = live.bitrate.min(50);
+        for (capture, audio) in [
+            (&mut self.recording.capture, &mut self.recording.audio),
+            (&mut self.clipping.capture, &mut self.clipping.audio),
+            (&mut self.streaming.capture, &mut self.streaming.audio),
+        ] {
             capture.fps = capture.fps.clamp(15, 240);
             capture.bitrate = capture.bitrate.clamp(2, 200);
             audio.tracks.truncate(8);

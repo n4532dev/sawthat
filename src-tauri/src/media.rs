@@ -652,6 +652,7 @@ mod tests {
             favorite: false,
             tracks: tracks.iter().map(|t| t.to_string()).collect(),
             edit: None,
+            uploads: Default::default(),
         }
     }
 

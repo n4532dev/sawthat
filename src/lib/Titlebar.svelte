@@ -2,7 +2,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window'
   import { api } from './api'
   import { clock } from './format'
-  import { app } from './state.svelte'
+  import { app, attempt } from './state.svelte'
   import Icon, { logo } from './ui/Icon.svelte'
   import { tooltip } from './ui/tooltip'
 
@@ -10,9 +10,12 @@
   let now = $state(Date.now())
   const status = $derived(app.status)
   const job = $derived(app.exports[0])
+  const upload = $derived(app.uploads.find((u) => u.state === 'uploading'))
+  const live = $derived(status?.outlets.some((o) => o.phase === 'live'))
+  const trouble = $derived(status?.outlets.filter((o) => o.phase === 'retrying').map((o) => o.name) ?? [])
 
   $effect(() => {
-    if (!status?.recording) return
+    if (!status?.recording && !status?.streaming) return
     const timer = setInterval(() => (now = Date.now()), 500)
     return () => clearInterval(timer)
   })
@@ -43,6 +46,11 @@
         <span class="mono shimmer">exporting {Math.round(job.progress * 100)}%</span>
         <button class="link" onclick={() => api.cancelExport(job.job)}>cancel</button>
       {/if}
+      {#if upload}
+        <span class="mono shimmer">uploading {Math.round(upload.progress * 100)}%</span>
+        <button class="link" onclick={() => attempt(api.cancelUpload(upload.id))}>cancel</button>
+      {/if}
+      {#if trouble.length}<span class="error mono">{trouble.join(', ')} not live</span>{/if}
       {#if status.error}<span class="error mono" {@attach tooltip(status.error)}>{status.error}</span>{/if}
     {/if}
   </div>
@@ -57,6 +65,12 @@
     {#if status}
       {#if status.clipping}
         <button class="link" {@attach tooltip(`save the last ${status.clipLength}s|${app.settings?.clipping.saveKey ?? ''}`)} onclick={() => api.saveClip()}>save clip</button>
+      {/if}
+      {#if status.streaming || app.settings?.streaming.channels.some((c) => c.enabled)}
+        <button class={['button', 'record', { active: live }]} {@attach tooltip(`${status.streaming ? 'end the stream' : 'start streaming'}|${app.settings?.streaming.startKey ?? ''}`)} onclick={() => api.toggleStream()}>
+          <i></i>
+          {#if live}<span class="mono">live {clock((now - status.streamingSince) / 1000)}</span>{:else}{status.streaming ? 'connecting' : 'go live'}{/if}
+        </button>
       {/if}
       <button class={['button', 'record', { active: status.recording }]} {@attach tooltip(`${status.recording ? 'stop' : 'start'} recording|${app.settings?.recording.startKey ?? ''}`)} onclick={() => api.toggleRecording()}>
         <i></i>

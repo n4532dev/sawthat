@@ -1,5 +1,5 @@
 import { listen } from '@tauri-apps/api/event'
-import { api, type ExportState, type Item, type NewVersion, type Settings, type Status } from './api'
+import { api, type Account, type ExportState, type Item, type NewVersion, type Service, type Settings, type Status, type Upload } from './api'
 
 interface Notice {
   id: number
@@ -15,6 +15,8 @@ export const app = $state({
   settings: null as Settings | null,
   status: null as Status | null,
   exports: [] as ExportState[],
+  uploads: [] as Upload[],
+  accounts: [] as Account[],
   notices: [] as Notice[],
   update: null as NewVersion | null,
   askUpdate: false,
@@ -45,6 +47,22 @@ export async function attempt(work: Promise<unknown>) {
 
 async function loadLibrary() {
   app.items = await api.library()
+}
+
+export async function loadAccounts() {
+  app.accounts = await api.accounts()
+}
+
+export const connected = () => app.accounts.filter((a) => a.connected).map((a) => a.service)
+
+export function uploadTarget(): Service | null {
+  const services = connected()
+  const chosen = app.settings?.uploading.to
+  return chosen && services.includes(chosen) ? chosen : (services[0] ?? null)
+}
+
+export function upload(ids: string[], service = uploadTarget()) {
+  if (service) attempt(api.upload(ids, service, app.settings!.uploading.deleteAfter))
 }
 
 export async function checkUpdate() {
@@ -94,6 +112,13 @@ export async function start() {
     listen<number>('update', (e) => {
       app.updating = e.payload
     }),
+    listen<Upload[]>('uploads', (e) => {
+      for (const { id, title, state, error } of e.payload) {
+        const before = app.uploads.find((u) => u.id === id)
+        if (state === 'failed' && before && before.state !== 'failed') notify(`${title} was not uploaded: ${error}`)
+      }
+      app.uploads = e.payload
+    }),
     listen<ExportState>('export', (e) => {
       const state = e.payload
       app.exports = app.exports.filter((x) => x.job !== state.job)
@@ -102,9 +127,10 @@ export async function start() {
       else if (state.error !== 'cancelled') notify(`export failed: ${state.error}`)
     }),
   ])
-  const [status, settings] = await Promise.all([api.status(), api.settings(), loadLibrary()])
+  const [status, settings, uploads] = await Promise.all([api.status(), api.settings(), api.uploads(), loadLibrary(), loadAccounts()])
   app.status = status
   app.settings = settings
+  app.uploads = uploads
   app.ready = true
   lookForUpdate()
   setInterval(lookForUpdate, 4 * 3600 * 1000)

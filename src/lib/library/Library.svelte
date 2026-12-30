@@ -24,9 +24,10 @@
 </script>
 
 <script lang="ts">
-  import { api, type Item } from '../api'
+  import { api, type Item, type Service } from '../api'
   import { bytes, dayName, daysAgo } from '../format'
-  import { app, attempt } from '../state.svelte'
+  import { serviceName } from '../services'
+  import { app, attempt, connected, upload, uploadTarget } from '../state.svelte'
   import Icon from '../ui/Icon.svelte'
   import Menu, { type MenuItem } from '../ui/Menu.svelte'
   import Modal from '../ui/Modal.svelte'
@@ -118,12 +119,18 @@
       { label: item.favorite ? 'remove favorite' : 'favorite', run: () => attempt(api.updateItem(item.id, { favorite: !item.favorite })) },
       { label: 'show in folder', run: () => attempt(api.reveal(item.id)) },
     ]
+    const places = many ? [] : (Object.entries(item.uploads ?? {}) as [Service, string][]).filter(([, url]) => url)
+    const cloud: MenuItem[] = [
+      ...connected().map((service) => ({ label: `upload to ${serviceName[service]}`, run: () => upload(ids, service) })),
+      ...places.map(([service]) => ({ label: `open in ${serviceName[service]}`, run: () => attempt(api.openUpload(item.id, service)) })),
+    ]
     menu = {
       x: e.clientX,
       y: e.clientY,
       items: [
         ...(many ? [] : single),
         { label: many ? `copy ${ids.length} files` : 'copy file', run: () => attempt(api.copy(ids)) },
+        ...(cloud.length ? [null, ...cloud] : []),
         null,
         { label: many ? `delete ${ids.length}` : 'delete', run: () => (deleting = ids) },
       ],
@@ -182,6 +189,15 @@
       {#if selected.length}
         <span>{selected.length} selected</span>
         <button class="link" onclick={() => attempt(api.copy(selected))}>copy files</button>
+        {#if uploadTarget()}
+          <button
+            class="link"
+            onclick={() => {
+              upload($state.snapshot(selected))
+              selected = []
+            }}>upload</button
+          >
+        {/if}
         <button class="link" onclick={() => (deleting = $state.snapshot(selected))}>delete</button>
         <button class="link" onclick={() => (selected = [])}>clear</button>
       {:else}

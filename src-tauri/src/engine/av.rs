@@ -1,6 +1,7 @@
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
@@ -11,7 +12,7 @@ pub const AUDIO_FRAME: usize = 1024;
 
 extern "C" {
     fn zy_quiet();
-    fn zy_video_open(name: *const c_char, device: *mut c_void, width: c_int, height: c_int, fps: c_int, bitrate: i64) -> *mut c_void;
+    fn zy_video_open(name: *const c_char, device: *mut c_void, width: c_int, height: c_int, fps: c_int, bitrate: i64, live: c_int) -> *mut c_void;
     fn zy_video_close(v: *mut c_void);
     fn zy_video_frame(v: *mut c_void, texture: *mut *mut c_void, index: *mut c_int) -> *mut c_void;
     fn zy_frame_free(frame: *mut c_void);
@@ -29,6 +30,8 @@ extern "C" {
     fn zy_packet_key(pkt: *const c_void) -> c_int;
     fn zy_packet_data(pkt: *const c_void, size: *mut c_int) -> *const u8;
     fn zy_mux_open(path: *const c_char, movflags: *const c_char, params: *const *const c_void, titles: *const *const c_char, count: c_int) -> *mut c_void;
+    fn zy_live_open(server: *const c_char, app: *const c_char, key: *const c_char, params: *const *const c_void, count: c_int, stop: *const u8, error: *mut c_int) -> *mut c_void;
+    fn zy_error_text(error: c_int, text: *mut c_char, size: c_int);
     fn zy_mux_write(m: *mut c_void, stream: c_int, data: *const u8, size: c_int, pts: i64, duration: i64, key: c_int) -> c_int;
     fn zy_mux_close(m: *mut c_void) -> c_int;
 }
@@ -37,9 +40,24 @@ pub fn init() {
     unsafe { zy_quiet() }
 }
 
+fn error_text(error: c_int) -> String {
+    const AVERROR_EXIT: c_int = -i32::from_le_bytes(*b"EXIT");
+    if error == AVERROR_EXIT {
+        return "the server did not answer".into();
+    }
+    let mut text = [0; 128];
+    let text = unsafe {
+        zy_error_text(error, text.as_mut_ptr(), text.len() as c_int);
+        CStr::from_ptr(text.as_ptr()).to_string_lossy()
+    };
+    log::warn!("could not go live: {text} ({error})");
+    "could not connect, check the server and the key".into()
+}
+
 pub struct Packet(NonNull<c_void>);
 
 unsafe impl Send for Packet {}
+unsafe impl Sync for Packet {}
 
 impl Packet {
     pub fn pts(&self) -> i64 {
@@ -118,9 +136,9 @@ impl FramePool {
 pub struct VideoEncoder(Arc<VideoHandle>);
 
 impl VideoEncoder {
-    pub fn open(name: &str, device: &ID3D11Device, width: u32, height: u32, fps: u32, bitrate: i64) -> Result<Self> {
+    pub fn open(name: &str, device: &ID3D11Device, width: u32, height: u32, fps: u32, bitrate: i64, live: bool) -> Result<Self> {
         let cname = CString::new(name)?;
-        let raw = unsafe { zy_video_open(cname.as_ptr(), device.as_raw(), width as c_int, height as c_int, fps as c_int, bitrate) };
+        let raw = unsafe { zy_video_open(cname.as_ptr(), device.as_raw(), width as c_int, height as c_int, fps as c_int, bitrate, live as c_int) };
         let handle = NonNull::new(raw).ok_or_else(|| anyhow!("could not open {name} at {width}x{height}"))?;
         Ok(Self(Arc::new(VideoHandle(handle))))
     }
@@ -176,7 +194,10 @@ impl Drop for AudioEncoder {
     }
 }
 
-pub struct Muxer(Option<NonNull<c_void>>);
+pub struct Muxer {
+    raw: Option<NonNull<c_void>>,
+    _stop: Option<Arc<AtomicBool>>,
+}
 
 unsafe impl Send for Muxer {}
 
@@ -197,24 +218,35 @@ impl Muxer {
         let params: Vec<_> = streams.iter().map(|(p, _)| p.0.as_ptr() as *const c_void).collect();
         let raw = unsafe { zy_mux_open(cpath.as_ptr(), flags.as_ptr(), params.as_ptr(), title_ptrs.as_ptr(), streams.len() as c_int) };
         match NonNull::new(raw) {
-            Some(raw) => Ok(Self(Some(raw))),
+            Some(raw) => Ok(Self { raw: Some(raw), _stop: None }),
             None => bail!("could not write to {}", path.display()),
         }
     }
 
+    pub fn live(server: &str, app: &str, key: &str, streams: &[&Params], stop: Arc<AtomicBool>) -> Result<Self> {
+        let (server, app, key) = (CString::new(server)?, CString::new(app)?, CString::new(key)?);
+        let params: Vec<_> = streams.iter().map(|p| p.0.as_ptr() as *const c_void).collect();
+        let mut error = 0;
+        let raw = unsafe { zy_live_open(server.as_ptr(), app.as_ptr(), key.as_ptr(), params.as_ptr(), params.len() as c_int, stop.as_ptr() as *const u8, &mut error) };
+        match NonNull::new(raw) {
+            Some(raw) => Ok(Self { raw: Some(raw), _stop: Some(stop) }),
+            None => bail!("{}", error_text(error)),
+        }
+    }
+
     pub fn write(&mut self, stream: usize, data: &[u8], pts: i64, duration: i64, key: bool) -> bool {
-        let Some(raw) = self.0 else { return false };
+        let Some(raw) = self.raw else { return false };
         unsafe { zy_mux_write(raw.as_ptr(), stream as c_int, data.as_ptr(), data.len() as c_int, pts, duration, key as c_int) >= 0 }
     }
 
     pub fn finish(mut self) -> bool {
-        self.0.take().is_some_and(|raw| unsafe { zy_mux_close(raw.as_ptr()) >= 0 })
+        self.raw.take().is_some_and(|raw| unsafe { zy_mux_close(raw.as_ptr()) >= 0 })
     }
 }
 
 impl Drop for Muxer {
     fn drop(&mut self) {
-        if let Some(raw) = self.0.take() {
+        if let Some(raw) = self.raw.take() {
             unsafe { zy_mux_close(raw.as_ptr()) };
         }
     }

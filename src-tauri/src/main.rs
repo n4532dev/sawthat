@@ -15,6 +15,8 @@ mod settings;
 mod shortcuts;
 mod sounds;
 mod updates;
+mod uploads;
+mod vault;
 
 use std::fs;
 use std::sync::Arc;
@@ -31,6 +33,8 @@ use controller::{Event, Shared, Status};
 use hotkeys::Action;
 use library::Library;
 use settings::Settings;
+use uploads::Uploads;
+use vault::Vault;
 
 pub fn open_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -55,7 +59,7 @@ pub fn open_window(app: &AppHandle) {
 }
 
 fn open_tray_menu(app: &AppHandle, at: PhysicalPosition<f64>) {
-    const SIZE: (f64, f64) = (180.0, 133.0);
+    const SIZE: (f64, f64) = (180.0, 161.0);
     if let Some(open) = app.get_webview_window("tray") {
         let _ = open.destroy();
         return;
@@ -107,6 +111,7 @@ pub fn bind_hotkeys(settings: &Settings) {
         (&settings.recording.start_key, Action::StartStopRecording),
         (&settings.clipping.toggle_key, Action::ToggleClipping),
         (&settings.clipping.save_key, Action::SaveClip),
+        (&settings.streaming.start_key, Action::StartStopStream),
     ]);
 }
 
@@ -127,6 +132,8 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         library: Library::load(data_dir.join("library.json"), data_dir.join("cache")),
         settings: Mutex::new(settings),
         settings_file,
+        vault: Vault::open(data_dir.join("accounts.dat")),
+        uploads: Uploads::load(data_dir.join("uploads.json")),
         data_dir,
         status: Mutex::new(Status::default()),
         writing: Mutex::new(Vec::new()),
@@ -145,6 +152,10 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     {
         let shared = shared.clone();
         thread::Builder::new().name("controller".into()).spawn(move || controller::run(shared, incoming))?;
+    }
+    {
+        let shared = shared.clone();
+        thread::Builder::new().name("uploads".into()).spawn(move || uploads::run(shared))?;
     }
     shared.sync_library();
     app.manage(App::new(shared, events));
@@ -194,6 +205,7 @@ fn main() {
             commands::update_item,
             commands::delete_items,
             commands::open_editor,
+            commands::close_editor,
             commands::import_image,
             commands::export_video,
             commands::cancel_export,
@@ -219,6 +231,19 @@ fn main() {
             commands::install_update,
             commands::toggle_recording,
             commands::save_clip,
+            commands::toggle_stream,
+            commands::list_stream_keys,
+            commands::set_stream_key,
+            commands::open_stream_page,
+            commands::get_uploads,
+            commands::list_accounts,
+            commands::connect_account,
+            commands::cancel_connect,
+            commands::disconnect_account,
+            commands::upload_items,
+            commands::retry_upload,
+            commands::cancel_upload,
+            commands::open_upload,
             commands::open_main,
             commands::quit_app,
         ])
@@ -230,6 +255,7 @@ fn main() {
                 let app = window.app_handle();
                 let state = app.state::<App>();
                 state.stop_levels();
+                state.shared.uploads.set_editing(None);
                 hotkeys::learn(None);
                 if !state.shared.settings.lock().general.close_to_tray {
                     let app = app.clone();
